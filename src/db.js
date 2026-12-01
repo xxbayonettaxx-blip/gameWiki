@@ -25,6 +25,9 @@ const {
   validateUserRole,
   validatePermissionRole,
   validateRolePermissionsPayload,
+  validateMediaAssetId,
+  validateMediaVariant,
+  validatePostAttachments,
   validateCategoryName,
   validateThreadTitle,
   validateThreadPinnedText,
@@ -36,11 +39,41 @@ const {
 // プロジェクトルートおよびスキーマ正本のパス（カレントディレクトリに依存しない __dirname 基準）
 const PROJECT_ROOT = path.resolve(__dirname, '..');
 const DEFAULT_SCHEMA_PATH = path.join(__dirname, 'schema.sql');
-const TARGET_SCHEMA_VERSION = 4;
+const TARGET_SCHEMA_VERSION = 5;
 
 // 1スレッドあたりの保存・取得上限と返信階層の深さ上限（見えない投稿の蓄積とネストDoSを防止）
 const DEFAULT_MAX_POSTS_PER_THREAD = 500;
 const DEFAULT_MAX_REPLY_DEPTH = 20;
+
+// Step 3 (v1.3): 画像投稿クォータ・保存上限の初期設定（実測値に基づき起動設定/定数調整）
+const DEFAULT_MEDIA_QUOTAS = Object.freeze({
+  maxSourceBytes: 5 * 1024 * 1024,
+  maxStoredBytesPerAsset: 2 * 1024 * 1024,
+  cooldownSeconds: 15,
+  user1hMaxAttempts: 10,
+  user1hMaxSourceBytes: 15 * 1024 * 1024,
+  user1hMaxStoredBytes: 10 * 1024 * 1024,
+  user24hMaxAttempts: 30,
+  user24hMaxSourceBytes: 45 * 1024 * 1024,
+  user24hMaxStoredBytes: 30 * 1024 * 1024,
+  maxUncommittedAssets: 100,
+  maxTotalStorageBytes: 2 * 1024 * 1024 * 1024,
+  processingTtlSeconds: 120,
+  pendingTtlSeconds: 3600,
+});
+
+function normalizeUtcIso(rawIso = new Date()) {
+  const dateObj = rawIso instanceof Date ? rawIso : new Date(rawIso);
+  if (Number.isNaN(dateObj.getTime())) {
+    throw new Error('UTC日時の形式が不正です。');
+  }
+  return dateObj.toISOString();
+}
+
+function addSecondsUtcIso(baseIso, offsetSeconds) {
+  const ms = Date.parse(normalizeUtcIso(baseIso)) + Number(offsetSeconds) * 1000;
+  return new Date(ms).toISOString();
+}
 
 // ---------------------------------------------------------------------
 // 1. 本番・ローカル通常起動用のDBパス解決ヘルパー
@@ -605,15 +638,297 @@ function createBoardDb(options = {}) {
           allowed = excluded.allowed,
           updated_at = excluded.updated_at
       `),
+
+      // Step 3 (v1.3): 画像投稿・クォータ・添付・認可配信・GC用ステートメント
+      countUncommittedMedia: sqlite.prepare(`
+        SELECT COUNT(*) AS cnt
+        FROM media_assets
+        WHERE status IN ('processing', 'pending')
+      `),
+
+      sumAllocatedMediaStorageBytes: sqlite.prepare(`
+        SELECT
+          COALESCE(SUM(CASE WHEN status IN ('pending', 'attached', 'deleting') THEN stored_bytes ELSE 0 END), 0) AS committed_bytes,
+          COALESCE(SUM(CASE WHEN status = 'processing' THEN reserved_stored_bytes ELSE 0 END), 0) AS reserved_bytes
+        FROM media_assets
+      `),
+
+      getLatestUserOrIpMediaCreatedAt: sqlite.prepare(`
+        SELECT MAX(created_at) AS last_created_at
+        FROM media_assets
+        WHERE (uploader_user_id = ? OR uploader_ip_hash = ?)
+          AND created_at > ?
+      `),
+
+      sumUserMediaQuotaInWindow: sqlite.prepare(`
+        SELECT
+          COUNT(*) AS attempts,
+          COALESCE(SUM(CASE WHEN status = 'processing' THEN reserved_source_bytes ELSE source_bytes END), 0) AS total_source_bytes,
+          COALESCE(SUM(CASE WHEN status = 'processing' THEN reserved_stored_bytes ELSE stored_bytes END), 0) AS total_stored_bytes
+        FROM media_assets
+        WHERE uploader_user_id = ?
+          AND created_at > ?
+      `),
+
+      insertProcessingMediaAsset: sqlite.prepare(`
+        INSERT INTO media_assets (
+          id, kind, storage, status, uploader_user_id, uploader_ip_hash,
+          reserved_source_bytes, reserved_stored_bytes, source_bytes, stored_bytes,
+          key_prefix, expires_at, created_at, updated_at
+        ) VALUES (?, ?, ?, 'processing', ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)
+      `),
+
+      getMediaAssetById: sqlite.prepare(`
+        SELECT *
+        FROM media_assets
+        WHERE id = ?
+      `),
+
+      listMediaVariantsByAssetId: sqlite.prepare(`
+        SELECT asset_id, variant, object_key, mime_type, bytes, width, height, sha256
+        FROM media_variants
+        WHERE asset_id = ?
+        ORDER BY variant ASC
+      `),
+
+      finalizeMediaProcessingToPending: sqlite.prepare(`
+        UPDATE media_assets
+        SET status = 'pending',
+            reserved_source_bytes = 0,
+            reserved_stored_bytes = 0,
+            source_bytes = ?,
+            stored_bytes = ?,
+            error_code = NULL,
+            expires_at = ?,
+            updated_at = ?
+        WHERE id = ?
+          AND status = 'processing'
+          AND expires_at > ?
+      `),
+
+      insertMediaVariant: sqlite.prepare(`
+        INSERT INTO media_variants (asset_id, variant, object_key, mime_type, bytes, width, height, sha256)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `),
+
+      markMediaProcessingOrPendingDeleting: sqlite.prepare(`
+        UPDATE media_assets
+        SET status = 'deleting',
+            reserved_source_bytes = 0,
+            reserved_stored_bytes = 0,
+            source_bytes = CASE WHEN ? > source_bytes THEN ? ELSE source_bytes END,
+            error_code = ?,
+            next_retry_at = ?,
+            expires_at = NULL,
+            updated_at = ?
+        WHERE id = ?
+          AND status IN ('processing', 'pending')
+      `),
+
+      countPostMediaForPost: sqlite.prepare(`
+        SELECT COUNT(*) AS cnt
+        FROM post_media
+        WHERE post_id = ?
+      `),
+
+      attachPendingMediaToPost: sqlite.prepare(`
+        UPDATE media_assets
+        SET status = 'attached',
+            expires_at = NULL,
+            updated_at = ?
+        WHERE id = ?
+          AND status = 'pending'
+          AND uploader_user_id = ?
+          AND kind = 'post'
+          AND expires_at > ?
+      `),
+
+      insertPostMedia: sqlite.prepare(`
+        INSERT INTO post_media (post_id, display_order, slot, asset_id, alt_text, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `),
+
+      listPostAttachmentsByThread: sqlite.prepare(`
+        SELECT
+          pm.post_id,
+          pm.display_order,
+          pm.slot,
+          pm.asset_id,
+          pm.alt_text,
+          mv.variant,
+          mv.mime_type,
+          mv.bytes,
+          mv.width,
+          mv.height
+        FROM post_media pm
+        JOIN posts p ON p.id = pm.post_id
+        JOIN media_assets ma ON ma.id = pm.asset_id
+        JOIN media_variants mv ON mv.asset_id = ma.id
+        WHERE p.thread_id = ?
+          AND p.is_deleted = 0
+          AND ma.status = 'attached'
+        ORDER BY pm.post_id ASC, pm.display_order ASC, pm.slot ASC, mv.variant ASC
+      `),
+
+      listPostAttachmentsByPostId: sqlite.prepare(`
+        SELECT
+          pm.post_id,
+          pm.display_order,
+          pm.slot,
+          pm.asset_id,
+          pm.alt_text,
+          mv.variant,
+          mv.mime_type,
+          mv.bytes,
+          mv.width,
+          mv.height
+        FROM post_media pm
+        JOIN posts p ON p.id = pm.post_id
+        JOIN media_assets ma ON ma.id = pm.asset_id
+        JOIN media_variants mv ON mv.asset_id = ma.id
+        WHERE pm.post_id = ?
+          AND p.is_deleted = 0
+          AND ma.status = 'attached'
+        ORDER BY pm.display_order ASC, pm.slot ASC, mv.variant ASC
+      `),
+
+      getDeliverableMediaVariant: sqlite.prepare(`
+        SELECT
+          ma.id AS asset_id,
+          ma.kind,
+          ma.storage,
+          ma.status,
+          mv.variant,
+          mv.object_key,
+          mv.mime_type,
+          mv.bytes,
+          mv.width,
+          mv.height,
+          mv.sha256,
+          pm.post_id,
+          p.thread_id
+        FROM media_assets ma
+        JOIN media_variants mv ON mv.asset_id = ma.id
+        JOIN post_media pm ON pm.asset_id = ma.id
+        JOIN posts p ON p.id = pm.post_id
+        WHERE ma.id = ?
+          AND mv.variant = ?
+          AND ma.status = 'attached'
+          AND p.is_deleted = 0
+      `),
+
+      listAttachedMediaForPost: sqlite.prepare(`
+        SELECT
+          pm.asset_id,
+          ma.key_prefix,
+          ma.storage,
+          ma.kind,
+          ma.status,
+          mv.object_key
+        FROM post_media pm
+        JOIN media_assets ma ON ma.id = pm.asset_id
+        LEFT JOIN media_variants mv ON mv.asset_id = ma.id
+        WHERE pm.post_id = ?
+      `),
+
+      deletePostMediaByPostId: sqlite.prepare(`
+        DELETE FROM post_media WHERE post_id = ?
+      `),
+
+      markAttachedMediaDeleting: sqlite.prepare(`
+        UPDATE media_assets
+        SET status = 'deleting',
+            error_code = ?,
+            next_retry_at = ?,
+            expires_at = NULL,
+            updated_at = ?
+        WHERE id = ?
+          AND status = 'attached'
+      `),
+
+      listOrphanedDeletedPostMedia: sqlite.prepare(`
+        SELECT DISTINCT pm.post_id
+        FROM post_media pm
+        JOIN posts p ON p.id = pm.post_id
+        WHERE p.is_deleted = 1
+      `),
+
+      expireStaleMediaAssets: sqlite.prepare(`
+        UPDATE media_assets
+        SET status = 'deleting',
+            reserved_source_bytes = 0,
+            reserved_stored_bytes = 0,
+            error_code = CASE WHEN status = 'processing' THEN 'PROCESSING_EXPIRED' ELSE 'PENDING_EXPIRED' END,
+            next_retry_at = ?,
+            expires_at = NULL,
+            updated_at = ?
+        WHERE id IN (
+          SELECT id
+          FROM media_assets
+          WHERE status IN ('processing', 'pending')
+            AND expires_at IS NOT NULL
+            AND expires_at <= ?
+          ORDER BY expires_at ASC, id ASC
+          LIMIT ?
+        )
+      `),
+
+      listDeletingMediaBatch: sqlite.prepare(`
+        SELECT id, kind, storage, key_prefix, source_bytes, stored_bytes, error_code, delete_attempts, next_retry_at, created_at
+        FROM media_assets
+        WHERE status = 'deleting'
+          AND (next_retry_at IS NULL OR next_retry_at <= ?)
+        ORDER BY COALESCE(next_retry_at, updated_at) ASC, id ASC
+        LIMIT ?
+      `),
+
+      deleteMediaVariantsByAssetId: sqlite.prepare(`
+        DELETE FROM media_variants WHERE asset_id = ?
+      `),
+
+      markMediaAssetDeleted: sqlite.prepare(`
+        UPDATE media_assets
+        SET status = 'deleted',
+            reserved_source_bytes = 0,
+            reserved_stored_bytes = 0,
+            next_retry_at = NULL,
+            expires_at = NULL,
+            updated_at = ?
+        WHERE id = ?
+          AND status = 'deleting'
+      `),
+
+      recordMediaDeleteFailure: sqlite.prepare(`
+        UPDATE media_assets
+        SET delete_attempts = delete_attempts + 1,
+            error_code = ?,
+            next_retry_at = ?,
+            updated_at = ?
+        WHERE id = ?
+          AND status = 'deleting'
+      `),
+
+      getMediaStatsSummary: sqlite.prepare(`
+        SELECT
+          COALESCE(SUM(CASE WHEN status = 'processing' THEN 1 ELSE 0 END), 0) AS processing_count,
+          COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_count,
+          COALESCE(SUM(CASE WHEN status = 'attached' THEN 1 ELSE 0 END), 0) AS attached_count,
+          COALESCE(SUM(CASE WHEN status = 'deleting' THEN 1 ELSE 0 END), 0) AS deleting_count,
+          COALESCE(SUM(CASE WHEN status = 'deleted' THEN 1 ELSE 0 END), 0) AS deleted_count,
+          COALESCE(SUM(CASE WHEN status IN ('pending', 'attached', 'deleting') THEN stored_bytes ELSE 0 END), 0) AS stored_bytes,
+          COALESCE(SUM(CASE WHEN status = 'processing' THEN reserved_stored_bytes ELSE 0 END), 0) AS reserved_stored_bytes
+        FROM media_assets
+      `),
     };
 
     // node:sqlite が返す null prototype オブジェクトを通常のプレーンオブジェクトへ変換する補助関数
     const toPlain = (row) => (row ? { ...row } : null);
-    const toPublicPost = (row) => {
+    const toPublicPost = (row, attachments = []) => {
       if (!row) return null;
       return {
         ...row,
         is_member: Boolean(row.is_member),
+        attachments: Boolean(row.is_deleted) ? [] : attachments,
       };
     };
     const toPublicUser = (row) => {
@@ -625,6 +940,161 @@ function createBoardDb(options = {}) {
         mustChangePassword: Boolean(row.must_change_password),
       };
     };
+
+    function buildAttachmentsMapFromRows(rows) {
+      const byPost = new Map();
+      for (const r of rows) {
+        const postId = Number(r.post_id);
+        let postList = byPost.get(postId);
+        if (!postList) {
+          postList = [];
+          byPost.set(postId, postList);
+        }
+        let item = postList.find(
+          (entry) => entry.assetId === r.asset_id && entry.slot === r.slot
+        );
+        if (!item) {
+          item = {
+            assetId: r.asset_id,
+            slot: r.slot,
+            altText: r.alt_text,
+            variants: {},
+          };
+          postList.push(item);
+        }
+        item.variants[r.variant] = {
+          width: Number(r.width),
+          height: Number(r.height),
+          bytes: Number(r.bytes),
+          mimeType: r.mime_type,
+        };
+      }
+      return byPost;
+    }
+
+    function assertUploaderSessionAndPermissionInTx({
+      uploaderUserId = null,
+      sessionTokenHash = null,
+      expectedAuthVersion = undefined,
+      enforceRole = null,
+      nowIso,
+    }) {
+      const utcNowIso = normalizeUtcIso(nowIso);
+      if (sessionTokenHash) {
+        const sess = stmts.getSessionAndUserByTokenHash.get(sessionTokenHash);
+        if (!sess || String(sess.expires_at) <= utcNowIso) {
+          throw new ValidationError(
+            'セッションが失効または期限切れです。再ログインしてください。',
+            401,
+            'SESSION_EXPIRED'
+          );
+        }
+        if (
+          uploaderUserId !== undefined &&
+          uploaderUserId !== null &&
+          Number(sess.user_id) !== Number(uploaderUserId)
+        ) {
+          throw new ValidationError(
+            '認証アカウントが一致しません。再ログインしてください。',
+            401,
+            'SESSION_EXPIRED'
+          );
+        }
+        if (
+          expectedAuthVersion !== undefined &&
+          expectedAuthVersion !== null &&
+          Number(sess.auth_version) !== Number(expectedAuthVersion)
+        ) {
+          throw new ValidationError(
+            '認証状態が変更されたため再ログインが必要です。',
+            401,
+            'SESSION_EXPIRED'
+          );
+        }
+        if (Boolean(sess.must_change_password)) {
+          throw new ValidationError(
+            '仮パスワードを変更するまで画像アップロードはできません。',
+            403,
+            'PASSWORD_CHANGE_REQUIRED'
+          );
+        }
+        const perms = readRolePermissionsMap(sess.role);
+        if (!perms.upload_image) {
+          throw new ValidationError(
+            '現在、画像アップロード権限が停止されているため利用できません。',
+            403,
+            'PERMISSION_DENIED'
+          );
+        }
+        return { userId: Number(sess.user_id), role: sess.role };
+      }
+
+      let effectiveRole = enforceRole;
+      if (uploaderUserId !== undefined && uploaderUserId !== null) {
+        const user = stmts.getUserById.get(uploaderUserId);
+        if (!user) {
+          throw new ValidationError('対象ユーザーが見つかりません。', 401, 'SESSION_EXPIRED');
+        }
+        if (Boolean(user.must_change_password)) {
+          throw new ValidationError(
+            '仮パスワードを変更するまで画像アップロードはできません。',
+            403,
+            'PASSWORD_CHANGE_REQUIRED'
+          );
+        }
+        if (!effectiveRole) {
+          effectiveRole = user.role;
+        }
+      }
+      if (!effectiveRole) {
+        throw new ValidationError('画像アップロードにはログインが必要です。', 403, 'PERMISSION_DENIED');
+      }
+      const perms = readRolePermissionsMap(effectiveRole);
+      if (!perms.upload_image) {
+        throw new ValidationError(
+          '現在、画像アップロード権限が停止されているため利用できません。',
+          403,
+          'PERMISSION_DENIED'
+        );
+      }
+      return {
+        userId: uploaderUserId !== undefined && uploaderUserId !== null ? Number(uploaderUserId) : null,
+        role: effectiveRole,
+      };
+    }
+
+    function detachMediaForPostsInTx(postIds, reason, nowIso = new Date().toISOString()) {
+      if (!Array.isArray(postIds) || postIds.length === 0) {
+        return [];
+      }
+      const utcNowIso = normalizeUtcIso(nowIso);
+      const detachedMap = new Map();
+      for (const pid of postIds) {
+        const rows = stmts.listAttachedMediaForPost.all(pid);
+        if (rows.length === 0) continue;
+        for (const r of rows) {
+          let entry = detachedMap.get(r.asset_id);
+          if (!entry) {
+            entry = {
+              assetId: r.asset_id,
+              keyPrefix: r.key_prefix,
+              storage: r.storage,
+              kind: r.kind,
+              variantKeys: [],
+            };
+            detachedMap.set(r.asset_id, entry);
+          }
+          if (r.object_key && !entry.variantKeys.includes(r.object_key)) {
+            entry.variantKeys.push(r.object_key);
+          }
+        }
+        stmts.deletePostMediaByPostId.run(pid);
+      }
+      for (const entry of detachedMap.values()) {
+        stmts.markAttachedMediaDeleting.run(reason, utcNowIso, utcNowIso, entry.assetId);
+      }
+      return Array.from(detachedMap.values());
+    }
 
     function isUniqueConstraintError(err) {
       const text = `${err?.message || ''} ${err?.errstr || ''}`;
@@ -944,9 +1414,12 @@ function createBoardDb(options = {}) {
         if (!thread) {
           return null;
         }
+        const attMap = buildAttachmentsMapFromRows(
+          stmts.listPostAttachmentsByThread.all(threadId)
+        );
         const posts = stmts.listPublicPostsByThread
           .all(threadId, maxPostsPerThread)
-          .map(toPublicPost);
+          .map((row) => toPublicPost(row, attMap.get(Number(row.id)) || []));
 
         return {
           thread,
@@ -958,10 +1431,23 @@ function createBoardDb(options = {}) {
         };
       },
 
-      // 新規投稿または返信の登録（トランザクション内で権限・整合性・件数上限・階層上限を検査）
-      createPost({ threadId, parentId = null, authorName, visitorId, content, createdBy = null, enforceRole = null }) {
+      // 新規投稿または返信の登録（トランザクション内で権限・整合性・件数上限・階層上限・添付1枚を検査）
+      createPost({
+        threadId,
+        parentId = null,
+        authorName,
+        visitorId,
+        content,
+        createdBy = null,
+        enforceRole = null,
+        attachments = [],
+        nowIso = new Date().toISOString(),
+      }) {
+        const cleanAttachments = validatePostAttachments(attachments);
+        const utcNowIso = normalizeUtcIso(nowIso);
+
         return runInTransaction(() => {
-          // 0. Step 2: 書き込み確定時点でロールの投稿権限を再確認（TX外変更との競合を防止）
+          // 0. Step 2/3: 書き込み確定時点でロール権限（投稿＋画像添付あり時は upload_image も両方）を再確認
           if (enforceRole !== null && enforceRole !== undefined) {
             const perms = readRolePermissionsMap(enforceRole);
             if (!perms.create_post) {
@@ -971,6 +1457,34 @@ function createBoardDb(options = {}) {
                   : '現在、一般会員による新規投稿は管理者により制限されています。',
                 403,
                 'PERMISSION_DENIED'
+              );
+            }
+            if (cleanAttachments.length > 0 && !perms.upload_image) {
+              throw new ValidationError(
+                '現在、画像アップロード権限が停止されているため画像を添付できません。',
+                403,
+                'PERMISSION_DENIED'
+              );
+            }
+          }
+
+          if (cleanAttachments.length > 0) {
+            if (!Number.isSafeInteger(createdBy) || createdBy < 1) {
+              throw new ValidationError(
+                '画像を添付して投稿するには会員ログインが必要です。',
+                403,
+                'PERMISSION_DENIED'
+              );
+            }
+            const creator = stmts.getUserById.get(createdBy);
+            if (!creator) {
+              throw new ValidationError('会員情報が見つかりません。', 401, 'SESSION_EXPIRED');
+            }
+            if (Boolean(creator.must_change_password)) {
+              throw new ValidationError(
+                '仮パスワードを変更するまで画像付き投稿はできません。',
+                403,
+                'PASSWORD_CHANGE_REQUIRED'
               );
             }
           }
@@ -1024,29 +1538,69 @@ function createBoardDb(options = {}) {
           // ④ 投稿行の挿入（DB側の複合外部キー・2引数trim CHECK制約でも二重に検証される）
           const info = stmts.insertPost.run(threadId, parentId, authorName, visitorId, content, createdBy);
           const newPostId = Number(info.lastInsertRowid);
-          return toPublicPost(stmts.getPublicPostById.get(newPostId));
+
+          // ⑤ 添付確定（Step 3 固定 1 枚：所有者・kind='post'・status='pending'・有効期限を同一TXで確定）
+          if (cleanAttachments.length > 0) {
+            const existingCount = Number(stmts.countPostMediaForPost.get(newPostId)?.cnt ?? 0);
+            if (existingCount > 0) {
+              throw new ValidationError('この投稿には既に画像が添付されています。', 400, 'TOO_MANY_ATTACHMENTS');
+            }
+            const att = cleanAttachments[0];
+            const attachInfo = stmts.attachPendingMediaToPost.run(
+              utcNowIso,
+              att.assetId,
+              createdBy,
+              utcNowIso
+            );
+            if (Number(attachInfo.changes ?? 0) !== 1) {
+              throw new ValidationError(
+                '指定された添付画像は存在しないか、有効期限切れ・所有者不一致・使用不可の状態です。',
+                400,
+                'INVALID_MEDIA_ATTACHMENT'
+              );
+            }
+            stmts.insertPostMedia.run(
+              newPostId,
+              att.displayOrder,
+              att.slot,
+              att.assetId,
+              att.altText,
+              utcNowIso
+            );
+          }
+
+          const postRow = stmts.getPublicPostById.get(newPostId);
+          const attMap = cleanAttachments.length > 0
+            ? buildAttachmentsMapFromRows(stmts.listPostAttachmentsByPostId.all(newPostId))
+            : new Map();
+          return toPublicPost(postRow, attMap.get(newPostId) || []);
         });
       },
 
-      // 管理者による論理削除（行と返信ツリー構造を残し、本文・名前を非表示化、ピン留めも解除する）
-      softDeletePost(postId, { adminAuth = null, audit = null } = {}) {
+      // 管理者による論理削除（行と返信ツリー構造を残し、本文・名前を非表示化、ピン留め解除＋添付画像配信即時停止）
+      softDeletePost(postId, { adminAuth = null, audit = null, nowIso = new Date().toISOString() } = {}) {
+        const utcNowIso = normalizeUtcIso(nowIso);
         return runInTransaction(() => {
           const actor = resolveAuditActorInTx(adminAuth, audit);
           const existing = stmts.getPostDeleteState.get(postId);
           if (!existing) {
-            return { found: false, alreadyDeleted: false };
+            return { found: false, alreadyDeleted: false, detachedMedia: [] };
           }
           if (existing.is_deleted === 1) {
-            return { found: true, alreadyDeleted: true };
+            return { found: true, alreadyDeleted: true, detachedMedia: [] };
           }
           stmts.markPostDeleted.run(postId);
+          const detachedMedia = detachMediaForPostsInTx([postId], 'POST_SOFT_DELETED', utcNowIso);
           recordAuditInTx(actor, {
             action: 'post_soft_delete',
             targetType: 'post',
             targetId: String(postId),
-            detail: { previousPinned: Boolean(existing.is_pinned) },
+            detail: {
+              previousPinned: Boolean(existing.is_pinned),
+              ...(detachedMedia.length > 0 ? { detachedMediaCount: detachedMedia.length } : {}),
+            },
           });
-          return { found: true, alreadyDeleted: false };
+          return { found: true, alreadyDeleted: false, detachedMedia };
         });
       },
 
@@ -1467,24 +2021,30 @@ function createBoardDb(options = {}) {
         };
       },
 
-      purgePostTree(postId, { adminAuth = null, audit = null } = {}) {
+      purgePostTree(postId, { adminAuth = null, audit = null, nowIso = new Date().toISOString() } = {}) {
+        const utcNowIso = normalizeUtcIso(nowIso);
         return runInTransaction(() => {
           const actor = resolveAuditActorInTx(adminAuth, audit);
           const rootPost = toPlain(stmts.getPostWithThreadAndCategory.get(postId));
           if (!rootPost) {
-            return { found: false, deletedCount: 0, deletedIds: [] };
+            return { found: false, deletedCount: 0, deletedIds: [], detachedMedia: [] };
           }
           const descendants = stmts.getPostDescendantsInLeafOrder.all(postId).map(toPlain);
-          const deletedIds = [];
+          const deletedIds = descendants.map((p) => p.id);
+          // ON DELETE RESTRICT 保護された post_media を先に解除し、対象画像を deleting へ移す
+          const detachedMedia = detachMediaForPostsInTx(deletedIds, 'POST_PURGE_TREE', utcNowIso);
           for (const p of descendants) {
             stmts.deletePostById.run(p.id);
-            deletedIds.push(p.id);
           }
           recordAuditInTx(actor, {
             action: 'post_purge_tree',
             targetType: 'post',
             targetId: String(postId),
-            detail: { threadId: rootPost.thread_id, deletedCount: deletedIds.length },
+            detail: {
+              threadId: rootPost.thread_id,
+              deletedCount: deletedIds.length,
+              ...(detachedMedia.length > 0 ? { detachedMediaCount: detachedMedia.length } : {}),
+            },
           });
           return {
             found: true,
@@ -1493,6 +2053,7 @@ function createBoardDb(options = {}) {
             category: { id: rootPost.category_id, name: rootPost.category_name },
             deletedCount: deletedIds.length,
             deletedIds,
+            detachedMedia,
             isSubtree: rootPost.parent_id !== null,
           };
         });
@@ -1520,12 +2081,14 @@ function createBoardDb(options = {}) {
           expectedPostCount = undefined,
           adminAuth = null,
           audit = null,
+          nowIso = new Date().toISOString(),
         } = options;
+        const utcNowIso = normalizeUtcIso(nowIso);
         return runInTransaction(() => {
           const actor = resolveAuditActorInTx(adminAuth, audit);
           const thread = toPlain(stmts.getThreadWithCategory.get(threadId));
           if (!thread) {
-            return { found: false, deletedPostsCount: 0, deletedPostIds: [] };
+            return { found: false, deletedPostsCount: 0, deletedPostIds: [], detachedMedia: [] };
           }
           const posts = stmts.getThreadPostsInLeafOrder.all(threadId, threadId).map(toPlain);
 
@@ -1550,10 +2113,11 @@ function createBoardDb(options = {}) {
             }
           }
 
-          const deletedPostIds = [];
+          const deletedPostIds = posts.map((p) => p.id);
+          // ON DELETE RESTRICT 保護された post_media を先に解除し、対象画像を deleting へ移す
+          const detachedMedia = detachMediaForPostsInTx(deletedPostIds, 'THREAD_PURGE', utcNowIso);
           for (const p of posts) {
             stmts.deletePostById.run(p.id);
-            deletedPostIds.push(p.id);
           }
           stmts.deleteThreadById.run(threadId);
           recordAuditInTx(actor, {
@@ -1564,6 +2128,7 @@ function createBoardDb(options = {}) {
               categoryId: thread.category_id,
               title: thread.title,
               deletedPostsCount: deletedPostIds.length,
+              ...(detachedMedia.length > 0 ? { detachedMediaCount: detachedMedia.length } : {}),
             },
           });
           return {
@@ -1572,6 +2137,7 @@ function createBoardDb(options = {}) {
             category: { id: thread.category_id, name: thread.category_name },
             deletedPostsCount: deletedPostIds.length,
             deletedPostIds,
+            detachedMedia,
           };
         });
       },
@@ -1653,9 +2219,12 @@ function createBoardDb(options = {}) {
         if (!thread) {
           return null;
         }
+        const attMap = buildAttachmentsMapFromRows(
+          stmts.listPostAttachmentsByThread.all(threadId)
+        );
         const posts = stmts.listPublicPostsByThread
           .all(threadId, maxPostsPerThread)
-          .map(toPublicPost);
+          .map((row) => toPublicPost(row, attMap.get(Number(row.id)) || []));
         return { thread, posts };
       },
 
@@ -1989,6 +2558,466 @@ function createBoardDb(options = {}) {
         return Number(info.changes ?? 0);
       },
 
+      // ---------------------------------------------------------------
+      // Step 3 (v1.3): 画像アセット事前予約・確定・認可配信・GC・復帰回収
+      // ・画像受信/sharp/FS処理中はDBトランザクションを開き続けない。
+      // ・3時点の権限検証①(予約)・②(確定)・③(createPost添付) を厳格実施。
+      // ---------------------------------------------------------------
+      reserveMediaUpload({
+        assetId,
+        kind = 'post',
+        storage = 'local',
+        keyPrefix,
+        uploaderUserId,
+        uploaderIpHash,
+        sessionTokenHash = null,
+        expectedAuthVersion = undefined,
+        enforceRole = null,
+        reservedSourceBytes = DEFAULT_MEDIA_QUOTAS.maxSourceBytes,
+        reservedStoredBytes = DEFAULT_MEDIA_QUOTAS.maxStoredBytesPerAsset,
+        extraDiskUsedBytes = 0,
+        quotas = DEFAULT_MEDIA_QUOTAS,
+        nowIso = new Date().toISOString(),
+      }) {
+        const cleanAssetId = validateMediaAssetId(assetId);
+        if (kind !== 'post') {
+          throw new ValidationError("Step 3 では kind = 'post' のみ予約できます。", 400);
+        }
+        if (storage !== 'local') {
+          throw new ValidationError("Step 3 では storage = 'local' のみ利用できます。", 400);
+        }
+        if (typeof keyPrefix !== 'string' || keyPrefix.length < 6 || keyPrefix.length > 64) {
+          throw new ValidationError('keyPrefix の長さが不正です。', 400);
+        }
+        if (typeof uploaderIpHash !== 'string' || uploaderIpHash.length < 16 || uploaderIpHash.length > 64) {
+          throw new ValidationError('uploaderIpHash の形式が不正です。', 400);
+        }
+        const safeUserId = parsePositiveInt(uploaderUserId, 'アップロード会員ID');
+        const q = { ...DEFAULT_MEDIA_QUOTAS, ...quotas };
+        const safeReservedSource = Math.max(0, Math.min(q.maxSourceBytes, Number(reservedSourceBytes) || 0));
+        const safeReservedStored = Math.max(1, Math.min(q.maxStoredBytesPerAsset, Number(reservedStoredBytes) || q.maxStoredBytesPerAsset));
+        const safeExtraBytes = Math.max(0, Number(extraDiskUsedBytes) || 0);
+        const utcNowIso = normalizeUtcIso(nowIso);
+        const processingExpiresIso = addSecondsUtcIso(utcNowIso, q.processingTtlSeconds);
+
+        return runInTransaction(() => {
+          // 時点①: セッション・仮パスワード・upload_image権限確認
+          assertUploaderSessionAndPermissionInTx({
+            uploaderUserId: safeUserId,
+            sessionTokenHash,
+            expectedAuthVersion,
+            enforceRole,
+            nowIso: utcNowIso,
+          });
+
+          // 全体未確定枠 (processing + pending <= 100)
+          const uncommitted = Number(stmts.countUncommittedMedia.get()?.cnt ?? 0);
+          if (uncommitted >= q.maxUncommittedAssets) {
+            throw new ValidationError(
+              '現在アップロード待ちの画像が混み合っているため受け付けできません。しばらく待ってから再試行してください。',
+              503,
+              'MEDIA_PENDING_CAP_EXCEEDED',
+              { uncommitted, maxUncommittedAssets: q.maxUncommittedAssets }
+            );
+          }
+
+          // 全体ストレージ上限 (既存保存 + processing予約 + 作業領域 + 今回予約)
+          const alloc = stmts.sumAllocatedMediaStorageBytes.get();
+          const projectedTotalBytes =
+            Number(alloc?.committed_bytes ?? 0) +
+            Number(alloc?.reserved_bytes ?? 0) +
+            safeExtraBytes +
+            safeReservedStored;
+          if (projectedTotalBytes > q.maxTotalStorageBytes) {
+            throw new ValidationError(
+              '画像保存容量の上限に達しているため受け付けできません。管理者へご連絡ください。',
+              503,
+              'MEDIA_STORAGE_LIMIT_EXCEEDED',
+              { projectedTotalBytes, maxTotalStorageBytes: q.maxTotalStorageBytes }
+            );
+          }
+
+          // 同一ユーザー / IPハッシュ クールダウン (15秒)
+          if (q.cooldownSeconds > 0) {
+            const cooldownCutoff = addSecondsUtcIso(utcNowIso, -q.cooldownSeconds);
+            const latest = stmts.getLatestUserOrIpMediaCreatedAt.get(
+              safeUserId,
+              uploaderIpHash,
+              cooldownCutoff
+            );
+            if (latest?.last_created_at) {
+              const unlockMs = Date.parse(latest.last_created_at) + q.cooldownSeconds * 1000;
+              const retryAfterSeconds = Math.max(
+                1,
+                Math.ceil((unlockMs - Date.parse(utcNowIso)) / 1000)
+              );
+              throw new ValidationError(
+                `連続での画像アップロードはできません。${retryAfterSeconds}秒後に再試行してください。`,
+                429,
+                'MEDIA_COOLDOWN',
+                { retryAfterSeconds }
+              );
+            }
+          }
+
+          // 直近1時間・24時間スライディング窓（deleted・失敗試行・processing予約合算）
+          const win1h = stmts.sumUserMediaQuotaInWindow.get(
+            safeUserId,
+            addSecondsUtcIso(utcNowIso, -3600)
+          );
+          if (
+            Number(win1h?.attempts ?? 0) >= q.user1hMaxAttempts ||
+            Number(win1h?.total_source_bytes ?? 0) + safeReservedSource > q.user1hMaxSourceBytes ||
+            Number(win1h?.total_stored_bytes ?? 0) + safeReservedStored > q.user1hMaxStoredBytes
+          ) {
+            throw new ValidationError(
+              '直近1時間の画像アップロード上限に達しました。時間をおいてから再試行してください。',
+              429,
+              'MEDIA_QUOTA_EXCEEDED',
+              { window: '1h', retryAfterSeconds: 60 }
+            );
+          }
+
+          const win24h = stmts.sumUserMediaQuotaInWindow.get(
+            safeUserId,
+            addSecondsUtcIso(utcNowIso, -86400)
+          );
+          if (
+            Number(win24h?.attempts ?? 0) >= q.user24hMaxAttempts ||
+            Number(win24h?.total_source_bytes ?? 0) + safeReservedSource > q.user24hMaxSourceBytes ||
+            Number(win24h?.total_stored_bytes ?? 0) + safeReservedStored > q.user24hMaxStoredBytes
+          ) {
+            throw new ValidationError(
+              '直近24時間の画像アップロード上限に達しました。時間をおいてから再試行してください。',
+              429,
+              'MEDIA_QUOTA_EXCEEDED',
+              { window: '24h', retryAfterSeconds: 300 }
+            );
+          }
+
+          stmts.insertProcessingMediaAsset.run(
+            cleanAssetId,
+            kind,
+            storage,
+            safeUserId,
+            uploaderIpHash,
+            safeReservedSource,
+            safeReservedStored,
+            keyPrefix,
+            processingExpiresIso,
+            utcNowIso,
+            utcNowIso
+          );
+
+          return toPlain(stmts.getMediaAssetById.get(cleanAssetId));
+        });
+      },
+
+      finalizeMediaUploadToPending({
+        assetId,
+        uploaderUserId,
+        sessionTokenHash = null,
+        expectedAuthVersion = undefined,
+        enforceRole = null,
+        sourceBytes,
+        variants,
+        pendingTtlSeconds = DEFAULT_MEDIA_QUOTAS.pendingTtlSeconds,
+        nowIso = new Date().toISOString(),
+      }) {
+        const cleanAssetId = validateMediaAssetId(assetId);
+        const safeUserId = parsePositiveInt(uploaderUserId, 'アップロード会員ID');
+        const safeSourceBytes = Math.max(0, Number(sourceBytes) || 0);
+        const utcNowIso = normalizeUtcIso(nowIso);
+        const pendingExpiresIso = addSecondsUtcIso(utcNowIso, pendingTtlSeconds);
+
+        return runInTransaction(() => {
+          const existing = toPlain(stmts.getMediaAssetById.get(cleanAssetId));
+          if (!existing || Number(existing.uploader_user_id) !== safeUserId) {
+            return { finalized: false, reason: 'EXPIRED_OR_INVALID_STATE', asset: existing };
+          }
+          if (existing.status !== 'processing') {
+            return { finalized: false, reason: 'EXPIRED_OR_INVALID_STATE', asset: existing };
+          }
+          if (!existing.expires_at || String(existing.expires_at) <= utcNowIso) {
+            stmts.markMediaProcessingOrPendingDeleting.run(
+              safeSourceBytes,
+              safeSourceBytes,
+              'PROCESSING_EXPIRED',
+              utcNowIso,
+              utcNowIso,
+              cleanAssetId
+            );
+            return {
+              finalized: false,
+              reason: 'EXPIRED_OR_INVALID_STATE',
+              asset: toPlain(stmts.getMediaAssetById.get(cleanAssetId)),
+            };
+          }
+
+          // 時点②: 変換中にセッション失効や upload_image 権限剥奪が起きていないか再確認
+          try {
+            assertUploaderSessionAndPermissionInTx({
+              uploaderUserId: safeUserId,
+              sessionTokenHash,
+              expectedAuthVersion,
+              enforceRole,
+              nowIso: utcNowIso,
+            });
+          } catch {
+            stmts.markMediaProcessingOrPendingDeleting.run(
+              safeSourceBytes,
+              safeSourceBytes,
+              'PERMISSION_OR_SESSION_REVOKED',
+              utcNowIso,
+              utcNowIso,
+              cleanAssetId
+            );
+            return {
+              finalized: false,
+              reason: 'PERMISSION_OR_SESSION_REVOKED',
+              asset: toPlain(stmts.getMediaAssetById.get(cleanAssetId)),
+            };
+          }
+
+          if (!Array.isArray(variants) || variants.length === 0) {
+            stmts.markMediaProcessingOrPendingDeleting.run(
+              safeSourceBytes,
+              safeSourceBytes,
+              'INVALID_VARIANTS',
+              utcNowIso,
+              utcNowIso,
+              cleanAssetId
+            );
+            return {
+              finalized: false,
+              reason: 'OUTPUT_EXCEEDS_RESERVED_LIMIT',
+              asset: toPlain(stmts.getMediaAssetById.get(cleanAssetId)),
+            };
+          }
+
+          let totalStoredBytes = 0;
+          const cleanVariants = [];
+          const seenVariants = new Set();
+          for (const v of variants) {
+            const vName = validateMediaVariant(v?.variant);
+            if (seenVariants.has(vName)) {
+              throw new ValidationError(`バリアント ${vName} が重複しています。`, 400);
+            }
+            seenVariants.add(vName);
+            const vBytes = Number(v?.bytes);
+            if (!Number.isSafeInteger(vBytes) || vBytes <= 0) {
+              totalStoredBytes = -1;
+              break;
+            }
+            totalStoredBytes += vBytes;
+            cleanVariants.push({
+              variant: vName,
+              objectKey: String(v.objectKey || ''),
+              mimeType: String(v.mimeType || 'image/webp'),
+              bytes: vBytes,
+              width: Number(v.width),
+              height: Number(v.height),
+              sha256: String(v.sha256 || ''),
+            });
+          }
+
+          if (totalStoredBytes <= 0 || totalStoredBytes > Number(existing.reserved_stored_bytes)) {
+            stmts.markMediaProcessingOrPendingDeleting.run(
+              safeSourceBytes,
+              safeSourceBytes,
+              'OUTPUT_EXCEEDS_RESERVED_LIMIT',
+              utcNowIso,
+              utcNowIso,
+              cleanAssetId
+            );
+            return {
+              finalized: false,
+              reason: 'OUTPUT_EXCEEDS_RESERVED_LIMIT',
+              asset: toPlain(stmts.getMediaAssetById.get(cleanAssetId)),
+            };
+          }
+
+          const upd = stmts.finalizeMediaProcessingToPending.run(
+            safeSourceBytes,
+            totalStoredBytes,
+            pendingExpiresIso,
+            utcNowIso,
+            cleanAssetId,
+            utcNowIso
+          );
+          if (Number(upd.changes ?? 0) !== 1) {
+            return {
+              finalized: false,
+              reason: 'EXPIRED_OR_INVALID_STATE',
+              asset: toPlain(stmts.getMediaAssetById.get(cleanAssetId)),
+            };
+          }
+
+          for (const v of cleanVariants) {
+            stmts.insertMediaVariant.run(
+              cleanAssetId,
+              v.variant,
+              v.objectKey,
+              v.mimeType,
+              v.bytes,
+              v.width,
+              v.height,
+              v.sha256
+            );
+          }
+
+          return {
+            finalized: true,
+            reason: null,
+            asset: toPlain(stmts.getMediaAssetById.get(cleanAssetId)),
+            variants: stmts.listMediaVariantsByAssetId.all(cleanAssetId).map(toPlain),
+          };
+        });
+      },
+
+      failMediaUploadToDeleting({
+        assetId,
+        sourceBytes = 0,
+        errorCode = 'UPLOAD_FAILED',
+        nowIso = new Date().toISOString(),
+      }) {
+        const cleanAssetId = validateMediaAssetId(assetId);
+        const safeSourceBytes = Math.max(0, Number(sourceBytes) || 0);
+        const utcNowIso = normalizeUtcIso(nowIso);
+        return runInTransaction(() => {
+          const info = stmts.markMediaProcessingOrPendingDeleting.run(
+            safeSourceBytes,
+            safeSourceBytes,
+            String(errorCode || 'UPLOAD_FAILED').slice(0, 64),
+            utcNowIso,
+            utcNowIso,
+            cleanAssetId
+          );
+          return {
+            transitioned: Number(info.changes ?? 0) === 1,
+            asset: toPlain(stmts.getMediaAssetById.get(cleanAssetId)),
+          };
+        });
+      },
+
+      getDeliverableMediaVariant({ assetId, variant }) {
+        const cleanAssetId = validateMediaAssetId(assetId);
+        const cleanVariant = validateMediaVariant(variant);
+        const row = stmts.getDeliverableMediaVariant.get(cleanAssetId, cleanVariant);
+        if (!row) {
+          return null;
+        }
+        return {
+          assetId: row.asset_id,
+          kind: row.kind,
+          storage: row.storage,
+          status: row.status,
+          variant: row.variant,
+          objectKey: row.object_key,
+          mimeType: row.mime_type,
+          bytes: Number(row.bytes),
+          width: Number(row.width),
+          height: Number(row.height),
+          sha256: row.sha256,
+          postId: Number(row.post_id),
+          threadId: Number(row.thread_id),
+        };
+      },
+
+      reconcileOrphanedDeletedPostMedia(nowIso = new Date().toISOString()) {
+        const utcNowIso = normalizeUtcIso(nowIso);
+        return runInTransaction(() => {
+          const rows = stmts.listOrphanedDeletedPostMedia.all();
+          const postIds = rows.map((r) => Number(r.post_id));
+          const detachedMedia = detachMediaForPostsInTx(
+            postIds,
+            'RECONCILED_AFTER_ROLLBACK',
+            utcNowIso
+          );
+          return {
+            reconciledPosts: postIds.length,
+            detachedMedia,
+          };
+        });
+      },
+
+      expireStaleMediaAssets(nowIso = new Date().toISOString(), limit = 100) {
+        const utcNowIso = normalizeUtcIso(nowIso);
+        const safeLimit = Math.max(1, Math.min(500, Number(limit) || 100));
+        const info = stmts.expireStaleMediaAssets.run(utcNowIso, utcNowIso, utcNowIso, safeLimit);
+        return Number(info.changes ?? 0);
+      },
+
+      listDeletingMediaBatch(nowIso = new Date().toISOString(), limit = 50) {
+        const utcNowIso = normalizeUtcIso(nowIso);
+        const safeLimit = Math.max(1, Math.min(200, Number(limit) || 50));
+        const rows = stmts.listDeletingMediaBatch.all(utcNowIso, safeLimit);
+        return rows.map((row) => {
+          const variants = stmts.listMediaVariantsByAssetId.all(row.id);
+          return {
+            assetId: row.id,
+            kind: row.kind,
+            storage: row.storage,
+            keyPrefix: row.key_prefix,
+            sourceBytes: Number(row.source_bytes),
+            storedBytes: Number(row.stored_bytes),
+            errorCode: row.error_code,
+            deleteAttempts: Number(row.delete_attempts),
+            nextRetryAt: row.next_retry_at,
+            createdAt: row.created_at,
+            variantKeys: variants.map((v) => v.object_key),
+          };
+        });
+      },
+
+      markMediaAssetDeleted(assetId, nowIso = new Date().toISOString()) {
+        const cleanAssetId = validateMediaAssetId(assetId);
+        const utcNowIso = normalizeUtcIso(nowIso);
+        return runInTransaction(() => {
+          stmts.deleteMediaVariantsByAssetId.run(cleanAssetId);
+          const info = stmts.markMediaAssetDeleted.run(utcNowIso, cleanAssetId);
+          return Number(info.changes ?? 0) === 1;
+        });
+      },
+
+      recordMediaDeleteFailure(assetId, errorCode, nextRetryIso, nowIso = new Date().toISOString()) {
+        const cleanAssetId = validateMediaAssetId(assetId);
+        const utcNowIso = normalizeUtcIso(nowIso);
+        const utcRetryIso = normalizeUtcIso(nextRetryIso);
+        const info = stmts.recordMediaDeleteFailure.run(
+          String(errorCode || 'DELETE_FAILED').slice(0, 64),
+          utcRetryIso,
+          utcNowIso,
+          cleanAssetId
+        );
+        return Number(info.changes ?? 0) === 1;
+      },
+
+      getMediaAssetById(assetId) {
+        const cleanAssetId = validateMediaAssetId(assetId);
+        const asset = toPlain(stmts.getMediaAssetById.get(cleanAssetId));
+        if (!asset) {
+          return null;
+        }
+        return {
+          ...asset,
+          variants: stmts.listMediaVariantsByAssetId.all(cleanAssetId).map(toPlain),
+        };
+      },
+
+      getMediaStats() {
+        const row = stmts.getMediaStatsSummary.get();
+        return {
+          processingCount: Number(row?.processing_count ?? 0),
+          pendingCount: Number(row?.pending_count ?? 0),
+          attachedCount: Number(row?.attached_count ?? 0),
+          deletingCount: Number(row?.deleting_count ?? 0),
+          deletedCount: Number(row?.deleted_count ?? 0),
+          storedBytes: Number(row?.stored_bytes ?? 0),
+          reservedStoredBytes: Number(row?.reserved_stored_bytes ?? 0),
+        };
+      },
+
       // DB制約テスト（test/db.test.js）で直接異常SQLの拒否を検証するための限定実行ヘルパー
       execRawForTesting(sql, params = []) {
         const stmt = sqlite.prepare(sql);
@@ -2016,6 +3045,7 @@ module.exports = {
   TARGET_SCHEMA_VERSION,
   DEFAULT_MAX_POSTS_PER_THREAD,
   DEFAULT_MAX_REPLY_DEPTH,
+  DEFAULT_MEDIA_QUOTAS,
   resolveProjectDbPath,
   vacuumSqliteConnectionToFile,
   createBoardDb,

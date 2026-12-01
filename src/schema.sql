@@ -1,6 +1,6 @@
 -- =====================================================================
--- basic_board v1.2 データベーススキーマ正本 (src/schema.sql)
--- 設計書 管理画面設計書・実装ロードマップ（第2.1版）PRAGMA user_version = 4 準拠
+-- basic_board v1.3 データベーススキーマ正本 (src/schema.sql)
+-- 設計書 画像投稿・配信・表示設定 設計書・実装ロードマップ（第2.2版）PRAGMA user_version = 5 準拠
 -- ※ 本ファイルは単一トランザクションで原子適用できるよう純粋なDDLのみを定義する。
 -- ※ 接続時PRAGMA（busy_timeout / journal_mode = WAL / foreign_keys = ON）は
 --    src/db.js 側でトランザクション外にて設定・検証する。
@@ -117,3 +117,64 @@ CREATE TABLE IF NOT EXISTS role_permissions (
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     PRIMARY KEY (role, permission_key)
 );
+
+-- 9. 画像アセット状態管理テーブル（v1.3 Step 3追加）
+-- ・処理開始前に 'processing' + reserved_*_bytes を登録し、並行送信による残量突破と孤児ファイル残留を防ぐ
+-- ・削除済み('deleted')後も 24 時間スライディング窓クォータ判定のため source_bytes/stored_bytes/created_at を保持する
+CREATE TABLE IF NOT EXISTS media_assets (
+    id TEXT PRIMARY KEY CHECK(length(id) = 24),
+    kind TEXT NOT NULL CHECK(kind IN ('post', 'avatar', 'fv', 'stamp', 'icon')),
+    storage TEXT NOT NULL CHECK(storage IN ('local', 'r2')),
+    status TEXT NOT NULL CHECK(status IN ('processing', 'pending', 'attached', 'deleting', 'deleted')),
+    uploader_user_id INTEGER,
+    uploader_ip_hash TEXT NOT NULL CHECK(length(uploader_ip_hash) BETWEEN 16 AND 64),
+    reserved_source_bytes INTEGER NOT NULL DEFAULT 0 CHECK(reserved_source_bytes >= 0),
+    reserved_stored_bytes INTEGER NOT NULL DEFAULT 0 CHECK(reserved_stored_bytes >= 0),
+    source_bytes INTEGER NOT NULL DEFAULT 0 CHECK(source_bytes >= 0),
+    stored_bytes INTEGER NOT NULL DEFAULT 0 CHECK(stored_bytes >= 0),
+    key_prefix TEXT NOT NULL CHECK(length(key_prefix) BETWEEN 6 AND 64),
+    error_code TEXT,
+    delete_attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at TEXT,
+    expires_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    FOREIGN KEY (uploader_user_id) REFERENCES users(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_media_quota_user ON media_assets(uploader_user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_media_quota_ip ON media_assets(uploader_ip_hash, created_at);
+CREATE INDEX IF NOT EXISTS idx_media_status_gc ON media_assets(status, expires_at, next_retry_at);
+
+-- 10. 画像バリアント（sm / md 等）実出力メタデータテーブル（v1.3 Step 3追加）
+-- ・HTML srcset の w 記述子および aspect-ratio 枠描画に使う実出力 width / height / bytes / sha256 を記録する
+CREATE TABLE IF NOT EXISTS media_variants (
+    asset_id TEXT NOT NULL,
+    variant TEXT NOT NULL CHECK(variant IN ('sm', 'md', 'av', 'stamp', 'fv_pc', 'fv_sp')),
+    object_key TEXT NOT NULL UNIQUE,
+    mime_type TEXT NOT NULL CHECK(mime_type IN ('image/webp', 'image/png', 'image/x-icon')),
+    bytes INTEGER NOT NULL CHECK(bytes > 0),
+    width INTEGER NOT NULL CHECK(width BETWEEN 1 AND 8192),
+    height INTEGER NOT NULL CHECK(height BETWEEN 1 AND 8192),
+    sha256 TEXT NOT NULL CHECK(length(sha256) = 64),
+    PRIMARY KEY (asset_id, variant),
+    FOREIGN KEY (asset_id) REFERENCES media_assets(id) ON DELETE CASCADE
+);
+
+-- 11. 投稿への画像添付中間テーブル（v1.3 Step 3追加）
+-- ・asset_id UNIQUE により別投稿・別列を跨いだ同一画像の二重添付を DDL レベルで禁止する
+-- ・ON DELETE RESTRICT により投稿/アセットの無断物理削除を防ぎ、必ず明示TXで post_media 解除→deleting 遷移を通す
+CREATE TABLE IF NOT EXISTS post_media (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    post_id INTEGER NOT NULL,
+    display_order INTEGER NOT NULL DEFAULT 0,
+    slot TEXT NOT NULL DEFAULT 'desktop' CHECK(slot IN ('desktop', 'mobile')),
+    asset_id TEXT NOT NULL UNIQUE,
+    alt_text TEXT NOT NULL DEFAULT '' CHECK(length(alt_text) <= 200),
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    UNIQUE (post_id, display_order, slot),
+    FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE RESTRICT,
+    FOREIGN KEY (asset_id) REFERENCES media_assets(id) ON DELETE RESTRICT
+);
+
+CREATE INDEX IF NOT EXISTS idx_post_media_post ON post_media(post_id, display_order, slot, id);

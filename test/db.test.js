@@ -804,7 +804,7 @@ test('認証DB移行・トランザクション・世代検証(R1)・セッシ�
 
   db = createBoardDb({ dbPath: v05DbPath });
 
-  assert.equal(db.getStatus().schemaVersion, 4);
+  assert.equal(db.getStatus().schemaVersion, 5);
   const migratedPosts = db.getThreadDetail(1).posts;
   assert.equal(migratedPosts.length, 1);
   assert.equal(migratedPosts[0].content, '既存投稿を維持');
@@ -1027,7 +1027,7 @@ test('v1.1管理MVP(DB): v2→v3移行・監査失敗ロールバック・F1復�
     v2Raw.close();
 
     migrated = createBoardDb({ dbPath: v2Path });
-    assert.equal(migrated.getStatus().schemaVersion, 4);
+    assert.equal(migrated.getStatus().schemaVersion, 5);
     assert.equal(migrated.listCategoriesWithThreads()[0].threads[0].title, 'v2既存スレッド');
     assert.equal(migrated.getThreadDetail(1).posts.length, 2);
     migrated.close();
@@ -1035,7 +1035,7 @@ test('v1.1管理MVP(DB): v2→v3移行・監査失敗ロールバック・F1復�
 
     // 再起動（再オープン）でもデータ不変・冪等であること
     db = createBoardDb({ dbPath: v2Path });
-    assert.equal(db.getStatus().schemaVersion, 4);
+    assert.equal(db.getStatus().schemaVersion, 5);
     assert.equal(db.getThreadDetail(1).posts.length, 2);
 
     // 2. updateThread による pinned_text / is_pinned 更新・クリア・制御文字拒否
@@ -1414,9 +1414,9 @@ test('P1-2 & 配備前確認回帰: 最後の1カテゴリ削除409保護＋バ�
     rawCheck.close();
     rawCheck = null;
 
-    // 正常スキーマで開き直せば安全に v4 へ移行し、既存データも残ること
+    // 正常スキーマで開き直せば安全に v5 へ移行し、既存データも残ること
     cleanDb = createBoardDb({ dbPath: v2RollbackPath });
-    assert.equal(cleanDb.getStatus().schemaVersion, 4);
+    assert.equal(cleanDb.getStatus().schemaVersion, 5);
     assert.equal(cleanDb.getThreadDetail(1).posts[0].content, 'ロールバック保護投稿');
   } finally {
     try { db?.close(); } catch {}
@@ -1557,9 +1557,9 @@ test('v1.2 ロール・権限管理(DB): v3→v4移行・権限冪等保持・ru
     rawRollback.close();
     rawRollback = null;
 
-    // 3. 正常スキーマで v3 → v4 移行、8行初期シード、設定カスタマイズ後の再オープン冪等保持確認
+    // 3. 正常スキーマで v3 → v5 移行、8行初期シード、設定カスタマイズ後の再オープン冪等保持確認
     db = createBoardDb({ dbPath: v3Path });
-    assert.equal(db.getStatus().schemaVersion, 4);
+    assert.equal(db.getStatus().schemaVersion, 5);
     assert.equal(db.getThreadDetail(1).posts[0].content, 'v3既存投稿');
 
     assert.deepEqual(db.getAllRolePermissions(), {
@@ -1602,7 +1602,7 @@ test('v1.2 ロール・権限管理(DB): v3→v4移行・権限冪等保持・ru
     db.close();
     db = null;
     reopened = createBoardDb({ dbPath: v3Path });
-    assert.equal(reopened.getStatus().schemaVersion, 4);
+    assert.equal(reopened.getStatus().schemaVersion, 5);
     assert.equal(reopened.getEffectivePermissionsForRole('guest').create_post, false);
     assert.equal(reopened.getEffectivePermissionsForRole('user').upload_image, true);
 
@@ -1810,6 +1810,598 @@ test('v1.2 ロール・権限管理(DB): v3→v4移行・権限冪等保持・ru
     try { inspectSrc?.close(); } catch {}
     try { inspectBak?.close(); } catch {}
     try { rawRollback?.close(); } catch {}
+    try { db?.close(); } catch {}
+    try { reopened?.close(); } catch {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v1.3 画像投稿MVP(DB): v4→v5移行・runBackup非移行・事前予約クォータ・3時点権限・1枚TX強制・削除連携・GC回収・復帰回収', () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { runBackup } = require('../src/backup');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'basic-board-v13-db-'));
+  let rawV4 = null;
+  let inspectSrc = null;
+  let inspectBak = null;
+  let rawFail = null;
+  let db = null;
+  let reopened = null;
+
+  const seedV4Sql = `
+    PRAGMA foreign_keys = ON;
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('admin', 'user')),
+      auth_version INTEGER NOT NULL DEFAULT 0,
+      must_change_password INTEGER NOT NULL DEFAULT 0 CHECK(must_change_password IN (0, 1)),
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    );
+    CREATE TABLE categories (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE,
+      display_order INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    );
+    CREATE TABLE threads (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      category_id INTEGER NOT NULL REFERENCES categories(id) ON DELETE RESTRICT,
+      title TEXT NOT NULL,
+      pinned_text TEXT,
+      is_pinned INTEGER NOT NULL DEFAULT 0,
+      display_order INTEGER NOT NULL DEFAULT 0,
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    );
+    CREATE TABLE posts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE RESTRICT,
+      parent_id INTEGER,
+      author_name TEXT NOT NULL DEFAULT '名無しさん',
+      visitor_id TEXT NOT NULL,
+      content TEXT NOT NULL,
+      is_pinned INTEGER NOT NULL DEFAULT 0,
+      is_deleted INTEGER NOT NULL DEFAULT 0,
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      UNIQUE (id, thread_id),
+      FOREIGN KEY (parent_id, thread_id) REFERENCES posts(id, thread_id) ON DELETE RESTRICT
+    );
+    CREATE TABLE sessions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      token_hash TEXT NOT NULL UNIQUE,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    );
+    CREATE TABLE admin_audit_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      actor_type TEXT NOT NULL CHECK(actor_type IN ('admin_web', 'cli')),
+      actor_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      actor_username TEXT NOT NULL,
+      action TEXT NOT NULL,
+      target_type TEXT NOT NULL,
+      target_id TEXT NOT NULL,
+      detail_json TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    );
+    CREATE TABLE role_permissions (
+      role TEXT NOT NULL CHECK(role IN ('user', 'guest')),
+      permission_key TEXT NOT NULL CHECK(permission_key IN ('create_post', 'create_thread', 'pin_post', 'upload_image')),
+      allowed INTEGER NOT NULL CHECK(allowed IN (0, 1)),
+      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      PRIMARY KEY (role, permission_key)
+    );
+    PRAGMA user_version = 4;
+    INSERT INTO users (username, password_hash, role) VALUES ('v4_admin', 'scrypt$v1$16384$8$1$abc$def', 'admin');
+    INSERT INTO users (username, password_hash, role) VALUES ('v4_user_a', 'scrypt$v1$16384$8$1$abc$def', 'user');
+    INSERT INTO users (username, password_hash, role) VALUES ('v4_user_b', 'scrypt$v1$16384$8$1$abc$def', 'user');
+    INSERT INTO categories (name, display_order) VALUES ('v4カテゴリ', 1);
+    INSERT INTO threads (category_id, title, display_order, created_by) VALUES (1, 'v4既存スレッド', 1, 1);
+    INSERT INTO posts (thread_id, parent_id, author_name, visitor_id, content, created_by)
+      VALUES (1, NULL, 'v4_user_a', 'vis_v4_1', 'v4既存会員投稿', 2);
+    INSERT INTO role_permissions (role, permission_key, allowed) VALUES
+      ('user',  'create_post',   1),
+      ('user',  'create_thread', 0),
+      ('user',  'pin_post',      0),
+      ('user',  'upload_image',  1),
+      ('guest', 'create_post',   0),
+      ('guest', 'create_thread', 0),
+      ('guest', 'pin_post',      0),
+      ('guest', 'upload_image',  0);
+  `;
+
+  try {
+    // 1. runBackup は既存 v4 DB を v5 へ移行しないこと
+    const v4Path = path.join(tmpDir, 'v4_board.db');
+    rawV4 = new DatabaseSync(v4Path);
+    rawV4.exec(seedV4Sql);
+    rawV4.close();
+    rawV4 = null;
+
+    const v4BakPath = path.join(tmpDir, 'v4_board_bak.db');
+    const bakRes = runBackup({ srcPath: v4Path, destPath: v4BakPath });
+    assert.equal(bakRes.success, true);
+    inspectSrc = new DatabaseSync(v4Path, { readOnly: true });
+    inspectBak = new DatabaseSync(v4BakPath, { readOnly: true });
+    assert.equal(Number(inspectSrc.prepare('PRAGMA user_version;').get().user_version), 4);
+    assert.equal(Number(inspectBak.prepare('PRAGMA user_version;').get().user_version), 4);
+    assert.equal(
+      inspectSrc.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'media_assets'").get(),
+      undefined
+    );
+    inspectSrc.close();
+    inspectSrc = null;
+    inspectBak.close();
+    inspectBak = null;
+
+    // 2. v4→v5 途中失敗時は単一トランザクションで完全ロールバックされること
+    const v4FailPath = path.join(tmpDir, 'v4_fail.db');
+    rawFail = new DatabaseSync(v4FailPath);
+    rawFail.exec(seedV4Sql);
+    rawFail.close();
+    rawFail = null;
+
+    const baseSchemaSql = fs.readFileSync(path.join(__dirname, '../src/schema.sql'), 'utf8');
+    const brokenV5SchemaPath = path.join(tmpDir, 'broken_v5_schema.sql');
+    fs.writeFileSync(
+      brokenV5SchemaPath,
+      `${baseSchemaSql}\nCREATE INDEX idx_v5_intentional_failure ON nonexistent_table(id);\n`,
+      'utf8'
+    );
+
+    assert.throws(
+      () => createBoardDb({ dbPath: v4FailPath, schemaPath: brokenV5SchemaPath }),
+      /nonexistent_table/
+    );
+    rawFail = new DatabaseSync(v4FailPath, { readOnly: true });
+    assert.equal(Number(rawFail.prepare('PRAGMA user_version;').get().user_version), 4);
+    assert.equal(
+      rawFail.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'media_assets'").get(),
+      undefined
+    );
+    assert.equal(rawFail.prepare('SELECT content FROM posts WHERE id = 1').get().content, 'v4既存会員投稿');
+    rawFail.close();
+    rawFail = null;
+
+    // 3. 正常移行 (v4 -> v5)・カスタム権限(guest.create_post=0)保持・再オープン冪等
+    db = createBoardDb({ dbPath: v4Path });
+    assert.equal(db.getStatus().schemaVersion, 5);
+    assert.equal(db.getEffectivePermissionsForRole('guest').create_post, false);
+    assert.equal(db.getEffectivePermissionsForRole('user').upload_image, true);
+    assert.deepEqual(db.getThreadDetail(1).posts[0].attachments, []);
+    db.close();
+    db = null;
+
+    reopened = createBoardDb({ dbPath: v4Path });
+    assert.equal(reopened.getStatus().schemaVersion, 5);
+    assert.equal(reopened.getEffectivePermissionsForRole('guest').create_post, false);
+
+    // 4. セッション発行＋事前予約クォータ（クールダウン・1h/24h迂回防止・未確定枠・総容量枠）
+    const t0 = '2026-12-01T10:00:00.000Z';
+    const expSess = '2026-12-08T10:00:00.000Z';
+    const userATokenHash = 'a'.repeat(64);
+    const userBTokenHash = 'b'.repeat(64);
+    reopened.issueSessionIfVersionMatches({
+      userId: 2,
+      expectedAuthVersion: 0,
+      tokenHash: userATokenHash,
+      expiresAt: expSess,
+      nowIso: t0,
+    });
+    reopened.issueSessionIfVersionMatches({
+      userId: 3,
+      expectedAuthVersion: 0,
+      tokenHash: userBTokenHash,
+      expiresAt: expSess,
+      nowIso: t0,
+    });
+
+    const asset1 = '000000000000000000000001';
+    const asset2 = '000000000000000000000002';
+    const asset3 = '000000000000000000000003';
+    const asset4 = '000000000000000000000004';
+    const keyPrefix = 'test/post/202612';
+    const ipHashA = 'a'.repeat(32);
+    const ipHashB = 'b'.repeat(32);
+
+    const r1 = reopened.reserveMediaUpload({
+      assetId: asset1,
+      keyPrefix,
+      uploaderUserId: 2,
+      uploaderIpHash: ipHashA,
+      sessionTokenHash: userATokenHash,
+      expectedAuthVersion: 0,
+      reservedSourceBytes: 100_000,
+      reservedStoredBytes: 50_000,
+      nowIso: t0,
+    });
+    assert.equal(r1.status, 'processing');
+    assert.equal(r1.reserved_stored_bytes, 50_000);
+
+    // 14秒後は 15秒クールダウンで 429 MEDIA_COOLDOWN
+    assert.throws(
+      () =>
+        reopened.reserveMediaUpload({
+          assetId: asset2,
+          keyPrefix,
+          uploaderUserId: 2,
+          uploaderIpHash: ipHashA,
+          sessionTokenHash: userATokenHash,
+          reservedSourceBytes: 1000,
+          reservedStoredBytes: 1000,
+          nowIso: '2026-12-01T10:00:14.000Z',
+        }),
+      (e) => e.statusCode === 429 && e.code === 'MEDIA_COOLDOWN' && e.details.retryAfterSeconds >= 1
+    );
+
+    // 別ユーザー＆別IPでも全体総容量枠(extraDiskUsedBytes含む)や未確定上限で 503 拒否できること
+    assert.throws(
+      () =>
+        reopened.reserveMediaUpload({
+          assetId: asset2,
+          keyPrefix,
+          uploaderUserId: 3,
+          uploaderIpHash: ipHashB,
+          sessionTokenHash: userBTokenHash,
+          reservedStoredBytes: 10_000,
+          quotas: { maxUncommittedAssets: 1 },
+          nowIso: '2026-12-01T10:00:16.000Z',
+        }),
+      (e) => e.statusCode === 503 && e.code === 'MEDIA_PENDING_CAP_EXCEEDED'
+    );
+    assert.throws(
+      () =>
+        reopened.reserveMediaUpload({
+          assetId: asset2,
+          keyPrefix,
+          uploaderUserId: 3,
+          uploaderIpHash: ipHashB,
+          sessionTokenHash: userBTokenHash,
+          reservedStoredBytes: 10_000,
+          extraDiskUsedBytes: 50_000,
+          quotas: { maxTotalStorageBytes: 100_000 },
+          nowIso: '2026-12-01T10:00:16.000Z',
+        }),
+      (e) => e.statusCode === 503 && e.code === 'MEDIA_STORAGE_LIMIT_EXCEEDED'
+    );
+
+    // 5. 変換確定(時点②)：sm+md > reserved_stored_bytes は拒否＋deleting、権限剥奪も拒否＋deleting、期限切れ後遅延確定拒否
+    const overOutRes = reopened.finalizeMediaUploadToPending({
+      assetId: asset1,
+      uploaderUserId: 2,
+      sessionTokenHash: userATokenHash,
+      expectedAuthVersion: 0,
+      sourceBytes: 90_000,
+      variants: [
+        { variant: 'sm', objectKey: `${keyPrefix}/${asset1}/sm.webp`, mimeType: 'image/webp', bytes: 20_000, width: 400, height: 300, sha256: '1'.repeat(64) },
+        { variant: 'md', objectKey: `${keyPrefix}/${asset1}/md.webp`, mimeType: 'image/webp', bytes: 35_000, width: 1000, height: 750, sha256: '2'.repeat(64) },
+      ],
+      nowIso: '2026-12-01T10:00:05.000Z',
+    });
+    assert.equal(overOutRes.finalized, false);
+    assert.equal(overOutRes.reason, 'OUTPUT_EXCEEDS_RESERVED_LIMIT');
+    assert.equal(overOutRes.asset.status, 'deleting');
+
+    // deleted 後も 24h クォータ窓から外れないため、回数上限(user1hMaxAttempts=1)で迂回できないこと
+    assert.equal(reopened.markMediaAssetDeleted(asset1, '2026-12-01T10:00:06.000Z'), true);
+    assert.throws(
+      () =>
+        reopened.reserveMediaUpload({
+          assetId: asset2,
+          keyPrefix,
+          uploaderUserId: 2,
+          uploaderIpHash: ipHashA,
+          sessionTokenHash: userATokenHash,
+          quotas: { user1hMaxAttempts: 1, cooldownSeconds: 0 },
+          nowIso: '2026-12-01T10:00:20.000Z',
+        }),
+      (e) => e.statusCode === 429 && e.code === 'MEDIA_QUOTA_EXCEEDED'
+    );
+
+    // 変換中の権限剥奪 -> 時点②で拒否＆deleting遷移
+    reopened.reserveMediaUpload({
+      assetId: asset2,
+      keyPrefix,
+      uploaderUserId: 2,
+      uploaderIpHash: ipHashA,
+      sessionTokenHash: userATokenHash,
+      reservedSourceBytes: 100_000,
+      reservedStoredBytes: 50_000,
+      nowIso: '2026-12-01T10:00:20.000Z',
+    });
+    reopened.updateRolePermissions({
+      role: 'user',
+      permissions: { upload_image: false },
+      audit: { actorType: 'cli', actorUserId: 1, actorUsername: 'cli' },
+    });
+    const revokedFin = reopened.finalizeMediaUploadToPending({
+      assetId: asset2,
+      uploaderUserId: 2,
+      sessionTokenHash: userATokenHash,
+      sourceBytes: 40_000,
+      variants: [
+        { variant: 'sm', objectKey: `${keyPrefix}/${asset2}/sm.webp`, mimeType: 'image/webp', bytes: 5_000, width: 320, height: 240, sha256: '3'.repeat(64) },
+      ],
+      nowIso: '2026-12-01T10:00:25.000Z',
+    });
+    assert.equal(revokedFin.finalized, false);
+    assert.equal(revokedFin.reason, 'PERMISSION_OR_SESSION_REVOKED');
+    assert.equal(revokedFin.asset.status, 'deleting');
+
+    // upload_image を戻して正常予約・期限切れ後遅延完了拒否を確認
+    reopened.updateRolePermissions({
+      role: 'user',
+      permissions: { upload_image: true },
+      audit: { actorType: 'cli', actorUserId: 1, actorUsername: 'cli' },
+    });
+    reopened.reserveMediaUpload({
+      assetId: asset3,
+      keyPrefix,
+      uploaderUserId: 2,
+      uploaderIpHash: ipHashA,
+      sessionTokenHash: userATokenHash,
+      reservedSourceBytes: 100_000,
+      reservedStoredBytes: 50_000,
+      quotas: { processingTtlSeconds: 10 },
+      nowIso: '2026-12-01T10:01:00.000Z',
+    });
+    const lateFin = reopened.finalizeMediaUploadToPending({
+      assetId: asset3,
+      uploaderUserId: 2,
+      sessionTokenHash: userATokenHash,
+      sourceBytes: 40_000,
+      variants: [
+        { variant: 'sm', objectKey: `${keyPrefix}/${asset3}/sm.webp`, mimeType: 'image/webp', bytes: 5_000, width: 320, height: 240, sha256: '4'.repeat(64) },
+      ],
+      nowIso: '2026-12-01T10:01:15.000Z',
+    });
+    assert.equal(lateFin.finalized, false);
+    assert.equal(lateFin.reason, 'EXPIRED_OR_INVALID_STATE');
+    assert.notEqual(reopened.getMediaAssetById(asset3).status, 'pending');
+
+    // 6. 正常 finalize -> pending (配信は不可) -> createPost 時点③(部分OFF・他者IDOR・二重添付) -> attached (配信可)
+    reopened.reserveMediaUpload({
+      assetId: asset4,
+      keyPrefix,
+      uploaderUserId: 2,
+      uploaderIpHash: ipHashA,
+      sessionTokenHash: userATokenHash,
+      reservedSourceBytes: 120_000,
+      reservedStoredBytes: 60_000,
+      nowIso: '2026-12-01T10:02:00.000Z',
+    });
+    const okFin = reopened.finalizeMediaUploadToPending({
+      assetId: asset4,
+      uploaderUserId: 2,
+      sessionTokenHash: userATokenHash,
+      sourceBytes: 80_000,
+      variants: [
+        { variant: 'sm', objectKey: `${keyPrefix}/${asset4}/sm.webp`, mimeType: 'image/webp', bytes: 8_000, width: 360, height: 480, sha256: '5'.repeat(64) },
+        { variant: 'md', objectKey: `${keyPrefix}/${asset4}/md.webp`, mimeType: 'image/webp', bytes: 24_000, width: 720, height: 960, sha256: '6'.repeat(64) },
+      ],
+      nowIso: '2026-12-01T10:02:05.000Z',
+    });
+    assert.equal(okFin.finalized, true);
+    assert.equal(okFin.asset.status, 'pending');
+    assert.equal(reopened.getDeliverableMediaVariant({ assetId: asset4, variant: 'md' }), null, 'pending中は配信不可');
+
+    // upload_image のみ OFF -> 文字投稿は通り、画像添付のみ 403 PERMISSION_DENIED（投稿も残らない）
+    reopened.updateRolePermissions({
+      role: 'user',
+      permissions: { upload_image: false },
+      audit: { actorType: 'cli', actorUserId: 1, actorUsername: 'cli' },
+    });
+    const postsBeforePartial = reopened.getThreadDetail(1).posts.length;
+    const textOnlyOk = reopened.createPost({
+      threadId: 1,
+      authorName: 'v4_user_a',
+      visitorId: 'vis_text_only',
+      content: 'upload_image OFF時の文字投稿',
+      createdBy: 2,
+      enforceRole: 'user',
+      nowIso: '2026-12-01T10:02:10.000Z',
+    });
+    assert.equal(textOnlyOk.content, 'upload_image OFF時の文字投稿');
+    assert.throws(
+      () =>
+        reopened.createPost({
+          threadId: 1,
+          authorName: 'v4_user_a',
+          visitorId: 'vis_img_blocked',
+          content: '画像添付は拒否されるべき',
+          createdBy: 2,
+          enforceRole: 'user',
+          attachments: [{ asset_id: asset4, alt_text: '禁止中の画像' }],
+          nowIso: '2026-12-01T10:02:11.000Z',
+        }),
+      (e) => e.statusCode === 403 && e.code === 'PERMISSION_DENIED'
+    );
+    assert.equal(reopened.getThreadDetail(1).posts.length, postsBeforePartial + 1);
+    assert.equal(reopened.getMediaAssetById(asset4).status, 'pending');
+
+    // upload_image を戻し、他ユーザー(user_b)による乗っ取り添付は失敗＆投稿ロールバック
+    reopened.updateRolePermissions({
+      role: 'user',
+      permissions: { upload_image: true },
+      audit: { actorType: 'cli', actorUserId: 1, actorUsername: 'cli' },
+    });
+    assert.throws(
+      () =>
+        reopened.createPost({
+          threadId: 1,
+          authorName: 'v4_user_b',
+          visitorId: 'vis_idor',
+          content: '他人のpending乗っ取り試行',
+          createdBy: 3,
+          enforceRole: 'user',
+          attachments: [{ asset_id: asset4, alt_text: '乗っ取り' }],
+          nowIso: '2026-12-01T10:02:12.000Z',
+        }),
+      (e) => e.statusCode === 400 && e.code === 'INVALID_MEDIA_ATTACHMENT'
+    );
+    assert.equal(reopened.getThreadDetail(1).posts.length, postsBeforePartial + 1);
+
+    // 正常添付（親なし投稿 & 返信両方用テスト）
+    const imgPost = reopened.createPost({
+      threadId: 1,
+      authorName: 'v4_user_a',
+      visitorId: 'vis_img_ok',
+      content: '画像付き投稿です',
+      createdBy: 2,
+      enforceRole: 'user',
+      attachments: [{ asset_id: asset4, alt_text: '攻略画像' }],
+      nowIso: '2026-12-01T10:02:15.000Z',
+    });
+    assert.equal(imgPost.attachments.length, 1);
+    assert.equal(imgPost.attachments[0].assetId, asset4);
+    assert.equal(imgPost.attachments[0].altText, '攻略画像');
+    assert.equal(imgPost.attachments[0].variants.md.width, 720);
+    assert.equal(reopened.getMediaAssetById(asset4).status, 'attached');
+    assert.equal(reopened.getDeliverableMediaVariant({ assetId: asset4, variant: 'md' }).bytes, 24_000);
+
+    // 同一 asset_id 二重添付 & 2枚同時添付の拒否
+    assert.throws(
+      () =>
+        reopened.createPost({
+          threadId: 1,
+          authorName: 'v4_user_a',
+          visitorId: 'vis_dup',
+          content: '二重添付試行',
+          createdBy: 2,
+          enforceRole: 'user',
+          attachments: [{ asset_id: asset4 }],
+          nowIso: '2026-12-01T10:02:16.000Z',
+        }),
+      (e) => e.statusCode === 400 && e.code === 'INVALID_MEDIA_ATTACHMENT'
+    );
+    assert.throws(
+      () =>
+        reopened.createPost({
+          threadId: 1,
+          authorName: 'v4_user_a',
+          visitorId: 'vis_two',
+          content: '2枚添付試行',
+          createdBy: 2,
+          enforceRole: 'user',
+          attachments: [{ asset_id: asset4 }, { asset_id: asset1 }],
+          nowIso: '2026-12-01T10:02:17.000Z',
+        }),
+      (e) => e.statusCode === 400 && e.code === 'TOO_MANY_ATTACHMENTS'
+    );
+
+    // 7. softDeletePost で即時配信遮断・deleting遷移・一覧マスク
+    const softDel = reopened.softDeletePost(imgPost.id, {
+      audit: { actorType: 'cli', actorUserId: 1, actorUsername: 'cli' },
+      nowIso: '2026-12-01T10:03:00.000Z',
+    });
+    assert.equal(softDel.found, true);
+    assert.equal(softDel.detachedMedia.length, 1);
+    assert.equal(softDel.detachedMedia[0].assetId, asset4);
+    assert.equal(reopened.getMediaAssetById(asset4).status, 'deleting');
+    assert.equal(reopened.getDeliverableMediaVariant({ assetId: asset4, variant: 'md' }), null);
+    const hiddenPost = reopened.getThreadDetail(1).posts.find((p) => p.id === imgPost.id);
+    assert.deepEqual(hiddenPost.attachments, []);
+
+    // 8. purgePostTree / purgeThread での ON DELETE RESTRICT 連携 & v5->v1.2 復帰回収
+    const asset5 = '000000000000000000000005';
+    const asset6 = '000000000000000000000006';
+    const asset7 = '000000000000000000000007';
+    for (const [idx, aid] of [asset5, asset6, asset7].entries()) {
+      const tsBase = `2026-12-01T10:1${idx}:00.000Z`;
+      reopened.reserveMediaUpload({
+        assetId: aid,
+        keyPrefix,
+        uploaderUserId: 2,
+        uploaderIpHash: ipHashA,
+        sessionTokenHash: userATokenHash,
+        reservedSourceBytes: 10_000,
+        reservedStoredBytes: 20_000,
+        nowIso: tsBase,
+      });
+      reopened.finalizeMediaUploadToPending({
+        assetId: aid,
+        uploaderUserId: 2,
+        sessionTokenHash: userATokenHash,
+        sourceBytes: 10_000,
+        variants: [
+          { variant: 'sm', objectKey: `${keyPrefix}/${aid}/sm.webp`, mimeType: 'image/webp', bytes: 2_000, width: 200, height: 200, sha256: '7'.repeat(64) },
+        ],
+        nowIso: `2026-12-01T10:1${idx}:05.000Z`,
+      });
+    }
+
+    const parentTxt = reopened.createPost({
+      threadId: 1,
+      authorName: 'v4_user_a',
+      visitorId: 'vis_tree_p',
+      content: 'ツリーの親',
+      createdBy: 2,
+    });
+    reopened.createPost({
+      threadId: 1,
+      parentId: parentTxt.id,
+      authorName: 'v4_user_a',
+      visitorId: 'vis_tree_c',
+      content: '画像付き子返信',
+      createdBy: 2,
+      attachments: [{ asset_id: asset5 }],
+      nowIso: '2026-12-01T10:15:00.000Z',
+    });
+    const purgeTreeRes = reopened.purgePostTree(parentTxt.id, {
+      audit: { actorType: 'cli', actorUserId: 1, actorUsername: 'cli' },
+      nowIso: '2026-12-01T10:16:00.000Z',
+    });
+    assert.equal(purgeTreeRes.deletedCount, 2);
+    assert.equal(purgeTreeRes.detachedMedia.length, 1);
+    assert.equal(purgeTreeRes.detachedMedia[0].assetId, asset5);
+    assert.equal(reopened.getMediaAssetById(asset5).status, 'deleting');
+
+    // 別スレッド作成 -> スレッド物理削除 (purgeThread) 連携
+    const subThread = reopened.createThread({
+      categoryId: 1,
+      title: '画像入り削除用スレッド',
+      audit: { actorType: 'cli', actorUserId: 1, actorUsername: 'cli' },
+    });
+    reopened.createPost({
+      threadId: subThread.id,
+      authorName: 'v4_user_a',
+      visitorId: 'vis_sub',
+      content: 'スレ消去予定の画像付き投稿',
+      createdBy: 2,
+      attachments: [{ asset_id: asset6 }],
+      nowIso: '2026-12-01T10:17:00.000Z',
+    });
+    const purgeThRes = reopened.purgeThread(subThread.id, {
+      audit: { actorType: 'cli', actorUserId: 1, actorUsername: 'cli' },
+      nowIso: '2026-12-01T10:18:00.000Z',
+    });
+    assert.equal(purgeThRes.deletedPostsCount, 1);
+    assert.equal(purgeThRes.detachedMedia[0].assetId, asset6);
+    assert.equal(reopened.getMediaAssetById(asset6).status, 'deleting');
+
+    // v5 -> v1.2 で論理削除された想定の残存 attached 画像の自動回収 (P1-3)
+    const orphanPost = reopened.createPost({
+      threadId: 1,
+      authorName: 'v4_user_a',
+      visitorId: 'vis_orphan',
+      content: '切り戻し中に論理削除される想定',
+      createdBy: 2,
+      attachments: [{ asset_id: asset7 }],
+      nowIso: '2026-12-01T10:20:00.000Z',
+    });
+    reopened.execRawForTesting('UPDATE posts SET is_deleted = 1 WHERE id = ?', [orphanPost.id]);
+    const recRes = reopened.reconcileOrphanedDeletedPostMedia('2026-12-01T10:25:00.000Z');
+    assert.equal(recRes.reconciledPosts, 1);
+    assert.equal(recRes.detachedMedia[0].assetId, asset7);
+    assert.equal(reopened.getMediaAssetById(asset7).status, 'deleting');
+  } finally {
+    try { rawV4?.close(); } catch {}
+    try { inspectSrc?.close(); } catch {}
+    try { inspectBak?.close(); } catch {}
+    try { rawFail?.close(); } catch {}
     try { db?.close(); } catch {}
     try { reopened?.close(); } catch {}
     fs.rmSync(tmpDir, { recursive: true, force: true });

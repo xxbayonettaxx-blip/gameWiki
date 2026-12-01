@@ -512,6 +512,105 @@ function validateRolePermissionsPayload(body) {
   return clean;
 }
 
+// ---------------------------------------------------------------------
+// 13. Step 3（v1.3）画像投稿・識別子・代替テキスト・IPハッシュ検証
+// ---------------------------------------------------------------------
+const MEDIA_ASSET_ID_RE = /^[0-9a-f]{24}$/;
+const MEDIA_VARIANT_KEYS = Object.freeze(['sm', 'md']);
+const MAX_MEDIA_ALT_TEXT_LENGTH = 200;
+
+function validateMediaAssetId(rawId) {
+  if (typeof rawId !== 'string' || !MEDIA_ASSET_ID_RE.test(rawId)) {
+    throw new ValidationError('画像アセットIDの形式が不正です。', 400, 'INVALID_MEDIA_ID');
+  }
+  return rawId;
+}
+
+function validateMediaVariant(rawVariant) {
+  if (typeof rawVariant !== 'string' || !MEDIA_VARIANT_KEYS.includes(rawVariant)) {
+    throw new ValidationError(
+      '指定された画像バリアントは不正です（sm または md のみ指定可能です）。',
+      400,
+      'INVALID_MEDIA_VARIANT'
+    );
+  }
+  return rawVariant;
+}
+
+function validateMediaAltText(rawAlt) {
+  if (rawAlt === null || rawAlt === undefined) {
+    return '';
+  }
+  if (typeof rawAlt !== 'string') {
+    throw new ValidationError('代替テキスト（alt_text）は文字列で指定してください。', 400);
+  }
+  if (AUTHOR_DISALLOWED_RE.test(rawAlt) || ZERO_WIDTH_RE.test(rawAlt)) {
+    throw new ValidationError(
+      '代替テキストに使用できない制御文字・改行・不可視文字が含まれています。',
+      400
+    );
+  }
+  const trimmed = rawAlt.replace(EDGE_WHITESPACE_RE, '');
+  if (countCodePoints(trimmed) > MAX_MEDIA_ALT_TEXT_LENGTH) {
+    throw new ValidationError(
+      `代替テキストは${MAX_MEDIA_ALT_TEXT_LENGTH}文字以内で入力してください。`,
+      400
+    );
+  }
+  return trimmed;
+}
+
+function validatePostAttachments(rawAttachments) {
+  if (rawAttachments === null || rawAttachments === undefined) {
+    return [];
+  }
+  if (!Array.isArray(rawAttachments)) {
+    throw new ValidationError('画像添付（attachments）は配列で指定してください。', 400);
+  }
+  if (rawAttachments.length > 1) {
+    throw new ValidationError(
+      'Step 3 では 1 投稿につき添付できる画像は 1 枚までです。',
+      400,
+      'TOO_MANY_ATTACHMENTS'
+    );
+  }
+  if (rawAttachments.length === 0) {
+    return [];
+  }
+  const item = rawAttachments[0];
+  if (!isPlainObject(item)) {
+    throw new ValidationError('画像添付要素の形式が不正です。', 400);
+  }
+  const assetId = validateMediaAssetId(item.asset_id);
+  if (item.slot !== undefined && item.slot !== null && item.slot !== 'desktop') {
+    throw new ValidationError(
+      "Step 3 では添付スロットは 'desktop' のみ指定できます。",
+      400,
+      'INVALID_MEDIA_SLOT'
+    );
+  }
+  const altText = validateMediaAltText(item.alt_text);
+  return [
+    {
+      assetId,
+      slot: 'desktop',
+      displayOrder: 0,
+      altText,
+    },
+  ];
+}
+
+// 24時間スライディング窓での制限判定用ハッシュ（日替わりしない固定ソルト・SHA-256先頭32桁hex）
+function hashUploaderIp({ ip, secret }) {
+  const validSecret = validateIdSecret(secret);
+  const normalizedIp = normalizeIp(ip);
+  return crypto
+    .createHmac('sha256', validSecret)
+    .update(`media-ip|${normalizedIp}`)
+    .digest('hex')
+    .slice(0, 32);
+}
+
 module.exports = {
   ValidationError,
   MIN_USERNAME_LENGTH,
@@ -521,6 +620,9 @@ module.exports = {
   EDITABLE_PERMISSION_ROLES,
   PERMISSION_KEYS,
   DEFAULT_ROLE_PERMISSIONS,
+  MEDIA_ASSET_ID_RE,
+  MEDIA_VARIANT_KEYS,
+  MAX_MEDIA_ALT_TEXT_LENGTH,
   countCodePoints,
   parsePositiveInt,
   validatePostInput,
@@ -534,6 +636,11 @@ module.exports = {
   validateUserRole,
   validatePermissionRole,
   validateRolePermissionsPayload,
+  validateMediaAssetId,
+  validateMediaVariant,
+  validateMediaAltText,
+  validatePostAttachments,
+  hashUploaderIp,
   validateAuthRegisterInput,
   validateAuthLoginInput,
   validateChangePasswordInput,
