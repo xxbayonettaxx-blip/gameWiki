@@ -17,5 +17,8 @@
     "test": "node --test test/*.test.js",
     "test:frontend": "node --test test/frontend.browser.cjs"
   },
-  "license": "ISC"
+  "license": "ISC",
+  "dependencies": {
+    "sharp": "0.35.6"
+  }
 }
