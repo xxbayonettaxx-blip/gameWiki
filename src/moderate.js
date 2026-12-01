@@ -27,6 +27,7 @@
  */
 
 const fs = require('node:fs');
+const path = require('node:path');
 const { createBoardDb, resolveProjectDbPath } = require('./db');
 const {
   parsePositiveInt,
@@ -35,6 +36,56 @@ const {
   validateUserRole,
 } = require('./validators');
 const { createScryptQueue } = require('./auth');
+const { resolveAssetsDir, createLocalStorageAdapter } = require('./storage');
+const { runMediaGc } = require('./media');
+const { createMediaDeleteJournal, resolveDeleteJournalPath } = require('./media_journal');
+
+function resolveCliMediaContext(dbPath) {
+  const isMemory = dbPath === ':memory:';
+  if (isMemory && !process.env.ASSETS_DIR && !process.env.MEDIA_DELETE_JOURNAL_PATH) {
+    return null;
+  }
+  const baseDir = isMemory ? process.cwd() : path.dirname(dbPath);
+  const assetsDir = resolveAssetsDir(process.env.ASSETS_DIR || path.join(baseDir, 'assets'));
+  const journalPath = resolveDeleteJournalPath(
+    process.env.MEDIA_DELETE_JOURNAL_PATH || path.join(baseDir, 'audit', 'media_delete_journal.jsonl')
+  );
+  const mediaEnv = (process.env.MEDIA_ENV || 'dev').trim();
+  return {
+    storage: createLocalStorageAdapter({ rootDir: assetsDir, envName: mediaEnv }),
+    journal: createMediaDeleteJournal({ journalPath }),
+  };
+}
+
+function finalizeCliDetachedMedia({
+  db,
+  dbPath,
+  action,
+  threadId = null,
+  postIds = [],
+  detachedMedia = [],
+  nowIso,
+}) {
+  if (!Array.isArray(detachedMedia) || detachedMedia.length === 0) {
+    return null;
+  }
+  const ctx = resolveCliMediaContext(dbPath);
+  if (!ctx) {
+    return null;
+  }
+  ctx.journal.appendEntry({
+    action,
+    deletedAt: nowIso,
+    threadId,
+    postIds,
+    assets: detachedMedia.map((m) => m.assetId),
+  });
+  const gcResult = runMediaGc({ db, storage: ctx.storage, nowIso });
+  console.log(
+    `[MODERATE] 添付画像後処理: detached=${detachedMedia.length} deleted=${gcResult.deletedCount} deferredByLock=${gcResult.deferredByBackupLock}`
+  );
+  return gcResult;
+}
 
 function parseNonNegativeInt(rawValue, label = '表示順') {
   if (typeof rawValue === 'string' && /^\d+$/.test(rawValue.trim())) {
@@ -66,6 +117,8 @@ function printUsage() {
   console.error('  npm run moderate -- revoke-sessions "<ユーザー名>"');
   console.error('  npm run moderate -- purge-tree <投稿ID> [--force]');
   console.error('  npm run moderate -- purge-thread <スレッドID> [--force]');
+  console.error('  npm run moderate -- media-gc');
+  console.error('  npm run moderate -- reconcile-media');
 }
 
 function promptHiddenLine(promptText) {
@@ -194,6 +247,8 @@ async function main() {
     'revoke-sessions',
     'purge-tree',
     'purge-thread',
+    'media-gc',
+    'reconcile-media',
   ];
 
   if (!validActions.includes(action)) {
@@ -214,6 +269,8 @@ async function main() {
     'reset-password',
     'set-role',
     'revoke-sessions',
+    'media-gc',
+    'reconcile-media',
   ];
   if (destructiveActions.includes(action) && dbPath !== ':memory:') {
     if (!fs.existsSync(dbPath)) {
@@ -432,7 +489,8 @@ async function main() {
       }
 
       // --force 指定時の本実行
-      const result = db.purgePostTree(postId, { audit: cliAudit });
+      const nowIso = new Date().toISOString();
+      const result = db.purgePostTree(postId, { audit: cliAudit, nowIso });
       if (!result.found) {
         console.error(`[MODERATE] 投稿 #${postId} は見つかりませんでした。`);
         process.exitCode = 1;
@@ -443,6 +501,15 @@ async function main() {
       );
       console.log(`削除された投稿ID (末端順): ${result.deletedIds.map((id) => `#${id}`).join(', ')}`);
       console.log(`対象スレッド: ${result.thread.title} (ID: ${result.thread.id})`);
+      finalizeCliDetachedMedia({
+        db,
+        dbPath,
+        action: 'cli_purge_tree',
+        threadId: result.thread?.id ?? null,
+        postIds: result.deletedIds,
+        detachedMedia: result.detachedMedia,
+        nowIso,
+      });
       return;
     }
 
@@ -479,7 +546,8 @@ async function main() {
       }
 
       // --force 指定時の本実行
-      const result = db.purgeThread(threadId, { audit: cliAudit });
+      const nowIso = new Date().toISOString();
+      const result = db.purgeThread(threadId, { audit: cliAudit, nowIso });
       if (!result.found) {
         console.error(`[MODERATE] スレッド #${threadId} は見つかりませんでした。`);
         process.exitCode = 1;
@@ -487,6 +555,53 @@ async function main() {
       }
       console.log(
         `[MODERATE] [SUCCESS] スレッド #${threadId}「${result.deletedThread.title}」および配下の投稿 ${result.deletedPostsCount} 件を物理削除しました。`
+      );
+      finalizeCliDetachedMedia({
+        db,
+        dbPath,
+        action: 'cli_purge_thread',
+        threadId,
+        postIds: result.deletedPostIds,
+        detachedMedia: result.detachedMedia,
+        nowIso,
+      });
+      return;
+    }
+
+    // 7b. メディアGC手動実行
+    if (action === 'media-gc') {
+      const ctx = resolveCliMediaContext(dbPath);
+      if (!ctx) {
+        throw new Error('インメモリDBでは ASSETS_DIR を明示指定しない限り media-gc を実行できません。');
+      }
+      const nowIso = new Date().toISOString();
+      const gcResult = runMediaGc({ db, storage: ctx.storage, nowIso });
+      console.log(
+        `[MODERATE] [SUCCESS] メディアGC完了: expired=${gcResult.expiredCount} processed=${gcResult.processed} deleted=${gcResult.deletedCount} failed=${gcResult.failedCount} deferredByLock=${gcResult.deferredByBackupLock}`
+      );
+      return;
+    }
+
+    // 7c. ロールバック復帰後の孤立削除済み投稿メディア補正 + GC
+    if (action === 'reconcile-media') {
+      const ctx = resolveCliMediaContext(dbPath);
+      if (!ctx) {
+        throw new Error('インメモリDBでは ASSETS_DIR を明示指定しない限り reconcile-media を実行できません。');
+      }
+      const nowIso = new Date().toISOString();
+      const rec = db.reconcileOrphanedDeletedPostMedia(nowIso);
+      if (rec.detachedMedia.length > 0) {
+        ctx.journal.appendEntry({
+          action: 'cli_reconcile',
+          deletedAt: nowIso,
+          threadId: null,
+          postIds: [],
+          assets: rec.detachedMedia.map((m) => m.assetId),
+        });
+      }
+      const gcResult = runMediaGc({ db, storage: ctx.storage, nowIso });
+      console.log(
+        `[MODERATE] [SUCCESS] ロールバック復帰メディア整合完了: reconciledPosts=${rec.reconciledPosts} detached=${rec.detachedMedia.length} expired=${gcResult.expiredCount} deleted=${gcResult.deletedCount} failed=${gcResult.failedCount} deferredByLock=${gcResult.deferredByBackupLock}`
       );
       return;
     }
@@ -645,7 +760,8 @@ async function main() {
     const postId = parsePositiveInt(rawPostId, '投稿ID');
 
     if (action === 'delete') {
-      const res = db.softDeletePost(postId, { audit: cliAudit });
+      const nowIso = new Date().toISOString();
+      const res = db.softDeletePost(postId, { audit: cliAudit, nowIso });
       if (!res.found) {
         console.error(`[MODERATE] 投稿 #${postId} は見つかりませんでした。`);
         process.exitCode = 1;
@@ -656,6 +772,15 @@ async function main() {
         return;
       }
       console.log(`[MODERATE] 投稿 #${postId} を論理削除（非表示マスク化）しました。子返信は維持されます。`);
+      finalizeCliDetachedMedia({
+        db,
+        dbPath,
+        action: 'cli_delete',
+        threadId: null,
+        postIds: [postId],
+        detachedMedia: res.detachedMedia,
+        nowIso,
+      });
       return;
     }
 

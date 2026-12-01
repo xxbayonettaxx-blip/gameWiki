@@ -835,6 +835,10 @@ function createBoardDb(options = {}) {
         DELETE FROM post_media WHERE post_id = ?
       `),
 
+      deletePostMediaByAssetId: sqlite.prepare(`
+        DELETE FROM post_media WHERE asset_id = ?
+      `),
+
       markAttachedMediaDeleting: sqlite.prepare(`
         UPDATE media_assets
         SET status = 'deleting',
@@ -844,6 +848,19 @@ function createBoardDb(options = {}) {
             updated_at = ?
         WHERE id = ?
           AND status = 'attached'
+      `),
+
+      markAnyNonDeletedMediaDeleting: sqlite.prepare(`
+        UPDATE media_assets
+        SET status = 'deleting',
+            reserved_source_bytes = 0,
+            reserved_stored_bytes = 0,
+            error_code = ?,
+            next_retry_at = ?,
+            expires_at = NULL,
+            updated_at = ?
+        WHERE id = ?
+          AND status IN ('processing', 'pending', 'attached')
       `),
 
       listOrphanedDeletedPostMedia: sqlite.prepare(`
@@ -2937,6 +2954,34 @@ function createBoardDb(options = {}) {
           return {
             reconciledPosts: postIds.length,
             detachedMedia,
+          };
+        });
+      },
+
+      // リストア時の削除ジャーナルリプレイ用: 指定アセットの post_media 紐付けを解除し、
+      // deleting / deleted 以外の状態であれば強制的に deleting へ遷移させる（冪等）
+      forceDetachAndMarkMediaDeleting(
+        assetId,
+        reason = 'JOURNAL_REPLAY',
+        nowIso = new Date().toISOString()
+      ) {
+        const cleanAssetId = validateMediaAssetId(assetId);
+        const utcNowIso = normalizeUtcIso(nowIso);
+        const reasonCode = String(reason || 'JOURNAL_REPLAY').slice(0, 64);
+        return runInTransaction(() => {
+          const existing = stmts.getMediaAssetById.get(cleanAssetId);
+          const detachedInfo = stmts.deletePostMediaByAssetId.run(cleanAssetId);
+          const markedInfo = stmts.markAnyNonDeletedMediaDeleting.run(
+            reasonCode,
+            utcNowIso,
+            utcNowIso,
+            cleanAssetId
+          );
+          return {
+            assetId: cleanAssetId,
+            existed: Boolean(existing),
+            detachedPostLinks: Number(detachedInfo.changes ?? 0),
+            markedDeleting: Number(markedInfo.changes ?? 0) > 0,
           };
         });
       },

@@ -17,6 +17,7 @@ const { PROJECT_ROOT, createBoardDb, resolveProjectDbPath } = require('./src/db'
 const { DEFAULT_PUBLIC_DIR, createApp } = require('./src/app');
 const { resolveAssetsDir, createLocalStorageAdapter } = require('./src/storage');
 const { DEFAULT_MEDIA_CONFIG, createImageQueue, runMediaGc } = require('./src/media');
+const { createMediaDeleteJournal, resolveDeleteJournalPath } = require('./src/media_journal');
 const { validateIdSecret } = require('./src/validators');
 const { version: APP_VERSION } = require('./package.json');
 
@@ -60,6 +61,9 @@ function startServer() {
   const publicDir = resolvePublicDir(process.env.PUBLIC_DIR);
   const assetsDir = resolveAssetsDir(process.env.ASSETS_DIR || './data/assets');
   const mediaEnv = (process.env.MEDIA_ENV || 'dev').trim();
+  const mediaDeleteJournalPath = resolveDeleteJournalPath(
+    process.env.MEDIA_DELETE_JOURNAL_PATH || './data/audit/media_delete_journal.jsonl'
+  );
   const enableImageUpload = String(process.env.ENABLE_IMAGE_UPLOAD || 'true').toLowerCase() !== 'false';
   const rawGcInterval = process.env.MEDIA_GC_INTERVAL_MS ?? '300000';
   const gcIntervalMs = Number(rawGcInterval);
@@ -67,11 +71,40 @@ function startServer() {
     throw new Error(`環境変数 MEDIA_GC_INTERVAL_MS の値が不正です: ${rawGcInterval}`);
   }
 
-  // 2. 実データベース・画像ストレージ・変換キューの初期化と PRAGMA 状態の検証
+  // 2. 実データベース・画像ストレージ・削除ジャーナル・変換キューの初期化と PRAGMA 状態の検証
   const db = createBoardDb({ dbPath });
   const dbStatus = db.getStatus();
   const mediaStorage = createLocalStorageAdapter({ rootDir: assetsDir, envName: mediaEnv });
+  const mediaJournal = createMediaDeleteJournal({ journalPath: mediaDeleteJournalPath });
   const imageQueue = createImageQueue();
+
+  // 2b. v1.2 ロールバック等から復帰した際の孤立削除済み投稿画像の整合補正と起動時 GC
+  const startupNowIso = new Date().toISOString();
+  const reconcileResult = db.reconcileOrphanedDeletedPostMedia(startupNowIso);
+  if (reconcileResult.reconciledPosts > 0 || reconcileResult.detachedMedia.length > 0) {
+    if (reconcileResult.detachedMedia.length > 0) {
+      mediaJournal.appendEntry({
+        action: 'startup_reconcile',
+        deletedAt: startupNowIso,
+        threadId: null,
+        postIds: [],
+        assets: reconcileResult.detachedMedia.map((m) => m.assetId),
+      });
+    }
+    console.log(
+      `[STARTUP] ロールバック復帰後の孤立画像参照を補正しました: posts=${reconcileResult.reconciledPosts} assets=${reconcileResult.detachedMedia.length}`
+    );
+  }
+  try {
+    const startupGc = runMediaGc({ db, storage: mediaStorage, nowIso: startupNowIso });
+    if (startupGc.deletedCount > 0 || startupGc.expiredCount > 0 || startupGc.deferredByBackupLock) {
+      console.log(
+        `[STARTUP] 初期メディアGC完了: expired=${startupGc.expiredCount} deleted=${startupGc.deletedCount} failed=${startupGc.failedCount} deferredByLock=${startupGc.deferredByBackupLock}`
+      );
+    }
+  } catch (startupGcErr) {
+    console.warn('[WARN] 起動時画像GCでエラーが発生しました:', startupGcErr?.message || 'unknown error');
+  }
 
   // 3. アプリケーションの組立て
   const server = createApp({
@@ -83,6 +116,7 @@ function startServer() {
     devInsecureCookie,
     publicDir,
     mediaStorage,
+    mediaJournal,
     imageQueue,
     enableImageUpload,
   });

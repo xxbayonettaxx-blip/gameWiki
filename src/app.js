@@ -42,6 +42,7 @@ const {
   MediaQueueFullError,
   MediaTimeoutError,
   createImageQueue,
+  runMediaGc,
 } = require('./media');
 const {
   SESSION_TTL_SECONDS,
@@ -448,6 +449,7 @@ function createApp(options = {}) {
     scryptOptions = {},
     publicDir = DEFAULT_PUBLIC_DIR,
     mediaStorage = null,
+    mediaJournal = null,
     imageQueue: customImageQueue = null,
     enableImageUpload = true,
     mediaConfig = {},
@@ -1898,10 +1900,36 @@ function createApp(options = {}) {
 
         ensurePlainBodyObject(await readJsonBody(req, maxBodyBytes));
         const postId = parsePositiveInt(adminDeleteMatch[1], '投稿ID');
-        const result = db.softDeletePost(postId, { adminAuth: adminCtx.buildTxAuth() });
+        const nowIso = nowFn().toISOString();
+        const result = db.softDeletePost(postId, {
+          adminAuth: adminCtx.buildTxAuth(),
+          nowIso,
+        });
         if (!result.found) {
           sendJson(res, 404, { error: '指定された投稿が見つかりません。' });
           return;
+        }
+        if (!result.alreadyDeleted && Array.isArray(result.detachedMedia) && result.detachedMedia.length > 0) {
+          if (mediaJournal) {
+            try {
+              mediaJournal.appendEntry({
+                action: 'admin_delete_post',
+                deletedAt: nowIso,
+                threadId: null,
+                postIds: [postId],
+                assets: result.detachedMedia.map((m) => m.assetId),
+              });
+            } catch (journalErr) {
+              console.error(`[MEDIA] 削除ジャーナル追記エラー: ${journalErr.message}`);
+            }
+          }
+          if (mediaStorage) {
+            try {
+              await runMediaGc({ db, storage: mediaStorage, nowIso });
+            } catch (gcErr) {
+              console.error(`[MEDIA] 管理削除後 GC エラー: ${gcErr.message}`);
+            }
+          }
         }
         sendJson(res, 200, { ok: true, postId, alreadyDeleted: result.alreadyDeleted });
         return;
@@ -2076,15 +2104,39 @@ function createApp(options = {}) {
 
         const expectedPostCount =
           body.expectedPostCount !== undefined ? body.expectedPostCount : body.expected_post_count;
+        const nowIso = nowFn().toISOString();
         const result = db.purgeThread(threadId, {
           requireConfirmation: true,
           confirmTitle: body.confirmTitle,
           expectedPostCount,
           adminAuth: adminCtx.buildTxAuth(),
+          nowIso,
         });
         if (!result.found) {
           sendJson(res, 404, { error: '指定されたスレッドが見つかりません。' });
           return;
+        }
+        if (Array.isArray(result.detachedMedia) && result.detachedMedia.length > 0) {
+          if (mediaJournal) {
+            try {
+              mediaJournal.appendEntry({
+                action: 'admin_purge_thread',
+                deletedAt: nowIso,
+                threadId,
+                postIds: result.deletedPostIds || [],
+                assets: result.detachedMedia.map((m) => m.assetId),
+              });
+            } catch (journalErr) {
+              console.error(`[MEDIA] スレッド物理削除ジャーナル追記エラー: ${journalErr.message}`);
+            }
+          }
+          if (mediaStorage) {
+            try {
+              await runMediaGc({ db, storage: mediaStorage, nowIso });
+            } catch (gcErr) {
+              console.error(`[MEDIA] スレッド物理削除後 GC エラー: ${gcErr.message}`);
+            }
+          }
         }
         sendJson(res, 200, {
           ok: true,
