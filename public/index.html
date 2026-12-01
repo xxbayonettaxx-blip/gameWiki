@@ -328,6 +328,16 @@
             <span>コメントに背景色をつける<small>本文と背景のコントラストを高めます。</small></span>
             <input id="comment-background" type="checkbox" checked>
           </label>
+
+          <fieldset class="image-mode-fieldset">
+            <legend>画像の表示モード（省データ設定）</legend>
+            <div class="image-mode-options">
+              <button type="button" data-set-image-mode="partial" aria-pressed="true">一部表示 <small>既定・押下で表示</small></button>
+              <button type="button" data-set-image-mode="all" aria-pressed="false">すべて表示 <small>自動読込</small></button>
+              <button type="button" data-set-image-mode="none" aria-pressed="false">非表示 <small>通信 0 回</small></button>
+            </div>
+            <p class="settings-subnote">※「非表示」にしても、既に開始された画像の通信自体は途中停止できません。</p>
+          </fieldset>
         </div>
       </div>
 
@@ -352,8 +362,8 @@
       </section>
 
       <div class="sidebar-bottom">
-        <span class="preview-dot" aria-hidden="true"></span>BOARD EDITION v1.2.0
-        <small>ツリー返信・管理MVP・会員認証対応</small>
+        <span class="preview-dot" aria-hidden="true"></span>BOARD EDITION v1.3.0
+        <small>ツリー返信・管理MVP・会員認証・画像投稿対応</small>
       </div>
     </aside>
 
@@ -439,10 +449,10 @@
 
       <footer class="page-footer">
         <span>COMMUNITY <b>BOARD</b></span>
-        <p>誰もが読みやすく参加しやすい汎用掲示板（v1.2.0）</p>
+        <p>誰もが読みやすく参加しやすい汎用掲示板（v1.3.0）</p>
         <button type="button" class="footer-guide" id="footer-guide">使い方</button>
         <a class="footer-guide" href="privacy.html">プライバシーポリシー</a>
-        <span class="footer-version">EDITION v1.2.0</span>
+        <span class="footer-version">EDITION v1.3.0</span>
         <small class="footer-copy">© 2026 KoohiQK</small>
       </footer>
     </main>
@@ -529,6 +539,34 @@
       <label class="visually-hidden" for="comment-body">本文（必須・2,000文字以内）</label>
       <textarea id="comment-body" rows="4" maxlength="2000" placeholder="本文を入力してください（必須・2,000文字以内）" required></textarea>
 
+      <!-- 画像添付セクション（会員限定・静止画1枚・送信時アップロード＋blob事前プレビュー） -->
+      <section id="composer-media-section" class="composer-media-section" aria-label="画像添付">
+        <p id="composer-media-notice" class="composer-media-notice" role="status" aria-live="polite" hidden></p>
+        <div id="composer-media-controls" class="composer-media-controls">
+          <input id="media-file-input" type="file" accept="image/jpeg,image/png,image/webp" class="visually-hidden" tabindex="-1">
+          <button type="button" id="media-pick-btn" class="button-secondary button-small">
+            <svg class="icon" aria-hidden="true"><use href="#icon-image"/></svg>
+            <span>画像を添付（1枚）</span>
+          </button>
+          <span id="media-file-hint" class="media-file-hint">JPEG/PNG/WebP・静止画・5 MiB以内・EXIF自動削除</span>
+        </div>
+        <div id="composer-media-preview" class="composer-media-preview" hidden>
+          <div class="composer-media-preview-row">
+            <img id="composer-media-thumb" class="composer-media-thumb" alt="添付予定画像のプレビュー">
+            <div class="composer-media-meta-col">
+              <p id="composer-media-meta" class="composer-media-meta"></p>
+              <button type="button" id="media-remove-btn" class="button-secondary button-small">添付を取り消す</button>
+            </div>
+          </div>
+          <label class="composer-alt-field" for="media-alt-input">
+            <span>画像の説明（代替テキスト / 任意・200文字以内）</span>
+            <input id="media-alt-input" type="text" maxlength="200" placeholder="例：ボス戦クリア編成スクリーンショット">
+            <small class="composer-alt-hint">画像内の写り込み（個人情報・他サービスID・通知内容等）は自動消去されません。投稿前にご確認ください。</small>
+          </label>
+        </div>
+        <p id="composer-media-error" class="form-error" role="alert"></p>
+      </section>
+
       <p id="form-error" class="form-error" role="alert"></p>
       <p class="form-note">日替わりIDが自動付与されます。個人情報や秘密情報は入力しないでください（<a class="policy-link" href="privacy.html" target="_blank" rel="noopener">プライバシーポリシー</a>）。</p>
       <p class="form-note">下書きはスレッドごとに、このページを開いている間だけ保持します。再読み込みすると消えます。</p>
@@ -555,9 +593,31 @@
       </li>
       <li>
         <strong>上からサッと引き出せる表示設定</strong>
-        <p>右上の「表示設定」からカラーテーマ（CUD対応）・文字サイズ・コメント背景色有無をいつでも切り替えられます。</p>
+        <p>右上の「表示設定」からカラーテーマ（CUD対応）・文字サイズ・コメント背景色有無・画像の表示モード（一部表示・すべて表示・非表示）をいつでも切り替えられます。</p>
+      </li>
+      <li>
+        <strong>会員限定の画像投稿（静止画1枚・省データ対応）</strong>
+        <p>ログイン済み会員はJPEG・PNG・WebPの静止画を1投稿あたり1枚添付できます（EXIF等の位置・機材情報はサーバーで自動削除されます）。ただしスクリーンショット内の写り込みは自動消去されないため投稿前にご確認ください。</p>
       </li>
     </ol>
+  </dialog>
+
+  <!-- ==================== 5b. 画像拡大プレビュー（Lightbox） ==================== -->
+  <dialog id="image-lightbox" class="image-lightbox" aria-labelledby="lightbox-caption">
+    <div class="lightbox-surface">
+      <div class="lightbox-header">
+        <p id="lightbox-caption" class="lightbox-caption"></p>
+        <button class="icon-button" type="button" id="lightbox-close" aria-label="画像プレビューを閉じる">×</button>
+      </div>
+      <div id="lightbox-stage" class="lightbox-stage">
+        <img id="lightbox-img" class="lightbox-img" alt="">
+        <div id="lightbox-error" class="lightbox-error" hidden>
+          <p id="lightbox-error-text">画像の読み込みに失敗しました。</p>
+          <button type="button" id="lightbox-retry" class="button-secondary button-small">再試行</button>
+        </div>
+      </div>
+      <p id="lightbox-meta" class="lightbox-meta"></p>
+    </div>
   </dialog>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
@@ -574,6 +634,7 @@
       <symbol id="icon-pin" viewBox="0 0 24 24"><path d="m9 3 9 9m-7-7-6 7 7 7 7-6M8 16l-5 5M5 12l-2 2 7 7 2-2"/></symbol>
       <symbol id="icon-pen" viewBox="0 0 24 24"><path d="m4 16-1 5 5-1L20 8l-4-4Zm10-10 4 4M15 5l2-2 4 4-2 2"/></symbol>
       <symbol id="icon-reply" viewBox="0 0 24 24"><path d="m9 5-6 6 6 6m-6-6h10c5 0 7 3 7 8"/></symbol>
+      <symbol id="icon-image" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10.5" r="1.5"/><path d="m21 16-5-5-6 6-3-3-4 4"/></symbol>
     </defs>
   </svg>
 

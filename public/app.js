@@ -19,6 +19,10 @@
   const ALLOWED_THEMES = ['light', 'dark', 'paper', 'ud-light', 'ud-dark'];
   const ALLOWED_FONTS = [14, 16, 18];
   const ALLOWED_SORTS = ['new', 'activity', 'old'];
+  const ALLOWED_IMAGE_MODES = ['partial', 'all', 'none'];
+  const ALLOWED_UPLOAD_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+  const MAX_MEDIA_UPLOAD_BYTES = 5 * 1024 * 1024;
+  const MAX_ALT_TEXT_LENGTH = 200;
   const AVATAR_COLORS = ['', 'sage', 'sand', 'blue'];
   const MAX_VISUAL_DEPTH = 2; // 親(0)・子(1)・孫(2)の3層までインデント、4層目以降はフラット
   const AUTH_MISMATCH_FORM_ERROR =
@@ -40,7 +44,13 @@
     failedTargetThread: null,   // 直近の切替GETが失敗した対象 { id, title, categoryId } | null
     posts: [],
     replyTarget: null,          // { id, name, content } | null
-    drafts: new Map(),          // threadId -> { content, replyId }（このページを開いている間だけ保持）
+    drafts: new Map(),          // threadId -> { content, replyId, mediaDraft }（このページを開いている間だけ保持）
+    mediaDraft: null,           // { file, objectUrl, altText, assetId, expiresAt, ownerUserId, error } | null
+    mediaError: '',
+    uploadAbortCtrl: null,
+    revealedMediaIds: new Set(),
+    lightboxTriggerEl: null,
+    lightboxAsset: null,
     composerOpen: false,
     composerTriggerEl: null,
     composerTriggerSelector: null,
@@ -52,7 +62,8 @@
     bootstrapSeq: 0,
     isAuthSubmitting: false,
     user: null,                 // { id, username, role, mustChangePassword } | null
-    permissions: { create_post: true },
+    permissions: { create_post: true, upload_image: false },
+    features: { imageUploadEnabled: true },
     anonAuthorDraft: '',
     pendingSessionExpired: false,
     pendingAuthChangedMessage: '',
@@ -66,6 +77,7 @@
       font: 16,
       background: true,
       sort: 'new',
+      imageMode: 'partial',
     },
   };
 
@@ -174,6 +186,7 @@
         if (ALLOWED_FONTS.includes(saved.font)) state.prefs.font = saved.font;
         if (typeof saved.background === 'boolean') state.prefs.background = saved.background;
         if (ALLOWED_SORTS.includes(saved.sort)) state.prefs.sort = saved.sort;
+        if (ALLOWED_IMAGE_MODES.includes(saved.imageMode)) state.prefs.imageMode = saved.imageMode;
       }
     } catch {
       // 保存制限環境では既定値で継続
@@ -184,6 +197,7 @@
   function applyPreferences(save = false) {
     document.documentElement.dataset.theme = state.prefs.theme;
     document.documentElement.dataset.font = String(state.prefs.font);
+    document.documentElement.dataset.imageMode = state.prefs.imageMode;
     document.body.classList.toggle('no-comment-bg', !state.prefs.background);
 
     document.querySelectorAll('button[data-set-theme]').forEach((btn) => {
@@ -191,6 +205,9 @@
     });
     document.querySelectorAll('button[data-set-font]').forEach((btn) => {
       btn.setAttribute('aria-pressed', String(Number(btn.dataset.setFont) === state.prefs.font));
+    });
+    document.querySelectorAll('button[data-set-image-mode]').forEach((btn) => {
+      btn.setAttribute('aria-pressed', String(btn.dataset.setImageMode === state.prefs.imageMode));
     });
     $('#comment-background').checked = state.prefs.background;
     const sortSelect = $('#sort');
@@ -471,6 +488,7 @@
     }
 
     syncSubmitAvailability();
+    syncComposerMediaUI();
   }
 
   function focusFirstAuthField() {
@@ -534,11 +552,35 @@
     else openAuthSheet();
   }
 
-  function commitAuthUser(nextUser, nextPerms) {
+  function invalidateMediaCacheOnUserChange(nextUserId) {
+    const clearStale = (draft) => {
+      if (draft && draft.assetId && draft.ownerUserId !== nextUserId) {
+        draft.assetId = null;
+        draft.expiresAt = null;
+        draft.ownerUserId = null;
+      }
+    };
+    clearStale(state.mediaDraft);
+    for (const entry of state.drafts.values()) {
+      clearStale(entry?.mediaDraft);
+    }
+  }
+
+  function commitAuthUser(nextUser, nextPerms, nextFeatures) {
+    const prevUserId = state.user?.id ?? null;
     state.authSeq += 1;
     state.user = nextUser || null;
     if (nextPerms && typeof nextPerms === 'object') {
       state.permissions = nextPerms;
+    }
+    if (nextFeatures && typeof nextFeatures === 'object') {
+      state.features = {
+        ...state.features,
+        imageUploadEnabled: nextFeatures.imageUploadEnabled !== false,
+      };
+    }
+    if ((state.user?.id ?? null) !== prevUserId) {
+      invalidateMediaCacheOnUserChange(state.user?.id ?? null);
     }
   }
 
@@ -552,7 +594,12 @@
       if (!res.ok) return { ok: false };
       const data = await res.json().catch(() => null);
       if (!data || typeof data !== 'object' || !('user' in data)) return { ok: false };
-      return { ok: true, user: data.user || null, permissions: data.permissions || null };
+      return {
+        ok: true,
+        user: data.user || null,
+        permissions: data.permissions || null,
+        features: data.features || null,
+      };
     } catch {
       return { ok: false };
     }
@@ -566,10 +613,10 @@
     const prevId = state.user?.id ?? null;
     const nextId = probed.user?.id ?? null;
     const hasDraft = Boolean(
-      state.composerOpen || ($('#comment-body')?.value || '') !== '' || state.drafts.size > 0
+      state.composerOpen || ($('#comment-body')?.value || '') !== '' || state.mediaDraft || state.drafts.size > 0
     );
     const switched = warnOnSwitch && hasDraft && prevId !== nextId;
-    commitAuthUser(probed.user, probed.permissions);
+    commitAuthUser(probed.user, probed.permissions, probed.features);
     if (switched) {
       state.pendingSessionExpired = nextId === null;
       state.pendingAuthChangedMessage =
@@ -653,6 +700,7 @@
 
     syncReplyingTargetHighlight();
     syncSubmitAvailability();
+    syncComposerMediaUI();
   }
 
   function rememberTrigger(triggerEl) {
@@ -671,10 +719,14 @@
   function saveCurrentDraft() {
     if (state.activeThreadId === null) return;
     const content = $('#comment-body').value;
-    if (content !== '' || state.replyTarget) {
+    if (state.mediaDraft) {
+      state.mediaDraft.altText = $('#media-alt-input')?.value ?? state.mediaDraft.altText ?? '';
+    }
+    if (content !== '' || state.replyTarget || state.mediaDraft) {
       state.drafts.set(state.activeThreadId, {
         content,
         replyId: state.replyTarget?.id ?? null,
+        mediaDraft: state.mediaDraft,
       });
     } else {
       state.drafts.delete(state.activeThreadId);
@@ -692,8 +744,13 @@
       $('#form-error').textContent =
         '下書きの返信先が見つからないため、新規投稿に切り替えました。送信前に内容を確認してください。';
     }
+    state.mediaDraft = draft?.mediaDraft ?? null;
+    state.mediaError = '';
+    const fileInput = $('#media-file-input');
+    if (fileInput) fileInput.value = '';
     const length = $('#comment-body').value.length;
     $('#character-count').textContent = `${length.toLocaleString('ja-JP')} / 2,000`;
+    syncComposerMediaUI();
   }
 
   function openComposer(replyPost = null, triggerEl = null) {
@@ -769,6 +826,378 @@
         (state.composerTriggerSelector ? $(state.composerTriggerSelector) : null) ||
         $('#write-comment');
       target?.focus({ preventScroll: true });
+    }
+  }
+
+  // -------------------------------------------------------------------
+  // 4b. 画像添付UI（会員限定・blob事前プレビュー・alt_text・送信時アップロード）
+  // -------------------------------------------------------------------
+  function formatMediaBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
+    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function canUseImageUpload() {
+    return Boolean(
+      state.user &&
+      !state.user.mustChangePassword &&
+      !state.pendingSessionExpired &&
+      state.features?.imageUploadEnabled !== false &&
+      state.permissions?.upload_image === true
+    );
+  }
+
+  function revokeMediaDraftUrl(draft) {
+    if (draft?.objectUrl && typeof URL?.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(draft.objectUrl);
+      draft.objectUrl = '';
+    }
+  }
+
+  function revokeAllDraftMediaUrls() {
+    revokeMediaDraftUrl(state.mediaDraft);
+    for (const entry of state.drafts.values()) {
+      revokeMediaDraftUrl(entry?.mediaDraft);
+    }
+  }
+
+  function syncComposerMediaUI() {
+    const noticeEl = $('#composer-media-notice');
+    const controlsEl = $('#composer-media-controls');
+    const pickBtn = $('#media-pick-btn');
+    const previewEl = $('#composer-media-preview');
+    const thumbEl = $('#composer-media-thumb');
+    const metaEl = $('#composer-media-meta');
+    const altInput = $('#media-alt-input');
+    const removeBtn = $('#media-remove-btn');
+    const errorEl = $('#composer-media-error');
+    if (!noticeEl || !pickBtn || !previewEl) return;
+
+    let noticeMsg = '';
+    if (state.features?.imageUploadEnabled === false) {
+      noticeMsg = '現在、画像アップロード機能を一時停止しています（文字のみの投稿は利用できます）。';
+    } else if (!state.user) {
+      noticeMsg = '画像の添付はログイン済み会員限定です（文字のみの投稿は可能です）。';
+    } else if (state.user.mustChangePassword) {
+      noticeMsg = '仮パスワードを新しいパスワードへ変更すると画像を添付できます。';
+    } else if (state.permissions?.upload_image === false) {
+      noticeMsg = '現在、このアカウント権限では画像アップロードが停止されています（文字のみの投稿は可能です）。';
+    }
+
+    noticeEl.hidden = !noticeMsg;
+    noticeEl.textContent = noticeMsg;
+
+    const uploadAllowed = canUseImageUpload();
+    if (controlsEl) {
+      controlsEl.hidden = state.features?.imageUploadEnabled === false;
+    }
+    pickBtn.disabled = !uploadAllowed || state.isSubmitting;
+
+    if (state.mediaDraft) {
+      previewEl.hidden = false;
+      if (thumbEl && state.mediaDraft.objectUrl && thumbEl.getAttribute('src') !== state.mediaDraft.objectUrl) {
+        thumbEl.src = state.mediaDraft.objectUrl;
+      }
+      if (metaEl) {
+        const statusLabel = state.mediaDraft.assetId && state.mediaDraft.ownerUserId === (state.user?.id ?? null)
+          ? 'アップロード済み'
+          : state.isSubmitting && state.uploadAbortCtrl
+            ? '変換・アップロード中...'
+            : '送信時にアップロード';
+        metaEl.textContent = `${state.mediaDraft.file.name} (${formatMediaBytes(state.mediaDraft.file.size)}) · ${statusLabel}`;
+      }
+      if (altInput && document.activeElement !== altInput) {
+        altInput.value = state.mediaDraft.altText || '';
+      }
+      if (altInput) {
+        altInput.disabled = state.isSubmitting;
+      }
+      if (removeBtn) {
+        removeBtn.disabled = false;
+      }
+    } else {
+      previewEl.hidden = true;
+      if (thumbEl && thumbEl.hasAttribute('src')) {
+        thumbEl.removeAttribute('src');
+      }
+      if (metaEl) metaEl.textContent = '';
+      if (altInput) {
+        if (document.activeElement !== altInput) altInput.value = '';
+        altInput.disabled = false;
+      }
+    }
+
+    if (errorEl) {
+      errorEl.textContent = state.mediaDraft?.error || state.mediaError || '';
+    }
+  }
+
+  function clearMediaDraft({ revoke = true, restoreFocusToPick = false } = {}) {
+    if (state.uploadAbortCtrl) {
+      state.uploadAbortCtrl.abort();
+      state.uploadAbortCtrl = null;
+    }
+    if (revoke && state.mediaDraft) {
+      revokeMediaDraftUrl(state.mediaDraft);
+    }
+    state.mediaDraft = null;
+    state.mediaError = '';
+    const fileInput = $('#media-file-input');
+    if (fileInput) fileInput.value = '';
+    syncComposerMediaUI();
+    if (restoreFocusToPick) {
+      const pickBtn = $('#media-pick-btn');
+      if (pickBtn && !pickBtn.disabled && !pickBtn.closest('[hidden]')) {
+        pickBtn.focus({ preventScroll: true });
+      } else {
+        $('#comment-body')?.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  function handleMediaFileSelected(file) {
+    state.mediaError = '';
+    if (!file) return;
+    if (!canUseImageUpload()) {
+      state.mediaError = '現在は画像を添付できません。';
+      syncComposerMediaUI();
+      return;
+    }
+    if (!ALLOWED_UPLOAD_MIME_TYPES.has(file.type)) {
+      const fileInput = $('#media-file-input');
+      if (fileInput) fileInput.value = '';
+      state.mediaError = 'JPEG・PNG・WebP の静止画のみ添付できます（SVG・非対応形式は不可）。';
+      syncComposerMediaUI();
+      return;
+    }
+    if (file.size <= 0 || file.size > MAX_MEDIA_UPLOAD_BYTES) {
+      const fileInput = $('#media-file-input');
+      if (fileInput) fileInput.value = '';
+      state.mediaError = '画像ファイルサイズは 5 MiB 以内にしてください。';
+      syncComposerMediaUI();
+      return;
+    }
+
+    revokeMediaDraftUrl(state.mediaDraft);
+    const objectUrl = URL.createObjectURL(file);
+    state.mediaDraft = {
+      file,
+      objectUrl,
+      altText: '',
+      assetId: null,
+      expiresAt: null,
+      ownerUserId: state.user?.id ?? null,
+      error: '',
+    };
+    syncComposerMediaUI();
+    $('#media-alt-input')?.focus({ preventScroll: true });
+  }
+
+  // -------------------------------------------------------------------
+  // 4c. 閲覧側 3 段階表示（partial / all / none）・実幅 srcset・再試行・Lightbox
+  // -------------------------------------------------------------------
+  function mediaUrl(assetId, variant) {
+    return `api/media/${encodeURIComponent(String(assetId))}/${encodeURIComponent(String(variant))}`;
+  }
+
+  function resolveAttachmentVariants(att) {
+    const variants = att?.variants && typeof att.variants === 'object' ? att.variants : {};
+    const sm = variants.sm && Number(variants.sm.width) > 0 ? variants.sm : null;
+    const md = variants.md && Number(variants.md.width) > 0 ? variants.md : null;
+    const aspect = md || sm || { width: 640, height: 360, bytes: 0 };
+    const fallbackName = sm ? 'sm' : md ? 'md' : null;
+    const fullName = md ? 'md' : sm ? 'sm' : null;
+    const srcsetParts = [];
+    if (sm) srcsetParts.push(`${mediaUrl(att.assetId, 'sm')} ${sm.width}w`);
+    if (md && (!sm || md.width !== sm.width)) srcsetParts.push(`${mediaUrl(att.assetId, 'md')} ${md.width}w`);
+    const displayBytes = Number(aspect.bytes || sm?.bytes || md?.bytes || 0);
+    return {
+      sm,
+      md,
+      aspect,
+      fallbackName,
+      fullName,
+      srcset: srcsetParts.join(', '),
+      displayBytes,
+    };
+  }
+
+  function createPostMediaFigure(att, { eager = false } = {}) {
+    const info = resolveAttachmentVariants(att);
+    const cleanAlt = typeof att.altText === 'string' ? att.altText.trim() : '';
+    const effectiveAlt = cleanAlt || '投稿された画像';
+
+    const figure = el('figure', 'post-media-figure is-loading');
+    figure.dataset.assetId = att.assetId;
+
+    const zoomBtn = el('button', 'post-media-zoom-btn');
+    zoomBtn.type = 'button';
+    zoomBtn.setAttribute('aria-label', `${effectiveAlt}を拡大表示`);
+    zoomBtn.setAttribute('aria-busy', 'true');
+
+    const img = el('img', 'post-media-img');
+    img.width = info.aspect.width;
+    img.height = info.aspect.height;
+    img.alt = effectiveAlt;
+    img.decoding = 'async';
+    img.loading = eager ? 'eager' : 'lazy';
+    img.sizes = '(max-width: 640px) calc(100vw - 64px), 640px';
+    zoomBtn.append(img);
+
+    const errorBox = el('div', 'post-media-error');
+    errorBox.hidden = true;
+    const errText = el('p', 'post-media-error-text', '画像の読み込みに失敗しました。');
+    const retryBtn = el('button', 'button-secondary button-small post-media-retry-btn', '再試行');
+    retryBtn.type = 'button';
+    errorBox.append(errText, retryBtn);
+
+    function startLoad() {
+      figure.classList.remove('is-error');
+      figure.classList.add('is-loading');
+      errorBox.hidden = true;
+      zoomBtn.hidden = false;
+      zoomBtn.setAttribute('aria-busy', 'true');
+      img.removeAttribute('src');
+      img.removeAttribute('srcset');
+      void img.offsetWidth;
+      if (info.srcset) img.srcset = info.srcset;
+      if (info.fallbackName) img.src = mediaUrl(att.assetId, info.fallbackName);
+    }
+
+    img.addEventListener('load', () => {
+      figure.classList.remove('is-loading', 'is-error');
+      zoomBtn.removeAttribute('aria-busy');
+    });
+
+    img.addEventListener('error', () => {
+      const hadFocus = document.activeElement === zoomBtn || zoomBtn.contains(document.activeElement);
+      figure.classList.remove('is-loading');
+      figure.classList.add('is-error');
+      zoomBtn.hidden = true;
+      zoomBtn.removeAttribute('aria-busy');
+      errorBox.hidden = false;
+      if (hadFocus) {
+        retryBtn.focus({ preventScroll: true });
+      }
+    });
+
+    zoomBtn.addEventListener('click', () => openLightbox(att, zoomBtn));
+    retryBtn.addEventListener('click', () => {
+      startLoad();
+      zoomBtn.focus({ preventScroll: true });
+    });
+
+    figure.append(zoomBtn, errorBox);
+    if (cleanAlt) {
+      figure.append(el('figcaption', 'post-media-caption', cleanAlt));
+    }
+
+    startLoad();
+    return figure;
+  }
+
+  function createPostMediaPlaceholder(postId, att) {
+    const info = resolveAttachmentVariants(att);
+    const cleanAlt = typeof att.altText === 'string' ? att.altText.trim() : '';
+    const sizeLabel = formatMediaBytes(info.displayBytes);
+
+    const wrap = el('div', 'post-media-placeholder');
+    const ratioSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    ratioSvg.classList.add('post-media-ratio-guide');
+    ratioSvg.setAttribute('viewBox', `0 0 ${info.aspect.width} ${info.aspect.height}`);
+    ratioSvg.setAttribute('aria-hidden', 'true');
+
+    const btn = el('button', 'post-media-reveal-btn');
+    btn.type = 'button';
+    btn.dataset.revealMedia = att.assetId;
+    btn.dataset.postId = String(postId);
+    btn.setAttribute(
+      'aria-label',
+      `${cleanAlt || '添付画像'}を表示（${sizeLabel}・${info.aspect.width}×${info.aspect.height}）`
+    );
+
+    const titleSpan = el('span', 'post-media-reveal-title');
+    titleSpan.append(icon('image'), el('span', '', `画像を表示（${sizeLabel}）`));
+
+    const subText = `${info.aspect.width} × ${info.aspect.height} px${cleanAlt ? ` ・ ${cleanAlt}` : ''}`;
+    btn.append(titleSpan, el('small', 'post-media-reveal-meta', subText));
+    wrap.append(ratioSvg, btn);
+    return wrap;
+  }
+
+  function renderPostAttachments(post) {
+    if (!post || post.is_deleted === 1 || !Array.isArray(post.attachments) || post.attachments.length === 0) {
+      return null;
+    }
+    const mode = ALLOWED_IMAGE_MODES.includes(state.prefs.imageMode) ? state.prefs.imageMode : 'partial';
+    const list = el('div', 'post-media-list');
+
+    for (const att of post.attachments) {
+      if (!att || !att.assetId) continue;
+      if (mode === 'none') {
+        const info = resolveAttachmentVariants(att);
+        const cleanAlt = typeof att.altText === 'string' ? att.altText.trim() : '';
+        const text = `添付画像（非表示モード・${formatMediaBytes(info.displayBytes)}${cleanAlt ? `・${cleanAlt}` : ''}）`;
+        list.append(el('p', 'post-media-hidden-note', text));
+      } else if (mode === 'all' || state.revealedMediaIds.has(att.assetId)) {
+        list.append(createPostMediaFigure(att, { eager: mode === 'partial' }));
+      } else {
+        list.append(createPostMediaPlaceholder(post.id, att));
+      }
+    }
+    return list;
+  }
+
+  function loadLightboxImage(att) {
+    const lbImg = $('#lightbox-img');
+    const lbError = $('#lightbox-error');
+    const lbStage = $('#lightbox-stage');
+    if (!lbImg || !lbError || !att) return;
+
+    const info = resolveAttachmentVariants(att);
+    const cleanAlt = typeof att.altText === 'string' ? att.altText.trim() : '';
+    const variantName = info.fullName || 'sm';
+    const variantMeta = info.md || info.sm;
+
+    lbError.hidden = true;
+    lbImg.hidden = false;
+    lbStage?.setAttribute('aria-busy', 'true');
+    lbImg.alt = cleanAlt || '添付画像プレビュー';
+    if (variantMeta) {
+      lbImg.width = variantMeta.width;
+      lbImg.height = variantMeta.height;
+    }
+    lbImg.removeAttribute('src');
+    lbImg.removeAttribute('srcset');
+    void lbImg.offsetWidth;
+    lbImg.src = mediaUrl(att.assetId, variantName);
+  }
+
+  function openLightbox(att, triggerEl) {
+    const dialog = $('#image-lightbox');
+    if (!dialog || !att) return;
+    state.lightboxTriggerEl = triggerEl || document.activeElement;
+    state.lightboxAsset = att;
+
+    const info = resolveAttachmentVariants(att);
+    const cleanAlt = typeof att.altText === 'string' ? att.altText.trim() : '';
+    setText('#lightbox-caption', cleanAlt || '添付画像プレビュー');
+    const variantMeta = info.md || info.sm;
+    setText(
+      '#lightbox-meta',
+      variantMeta ? `${variantMeta.width} × ${variantMeta.height} px · ${formatMediaBytes(variantMeta.bytes)}` : ''
+    );
+    loadLightboxImage(att);
+    dialog.showModal();
+    $('#lightbox-close')?.focus({ preventScroll: true });
+  }
+
+  function closeLightbox() {
+    const dialog = $('#image-lightbox');
+    if (dialog?.open) {
+      dialog.close();
     }
   }
 
@@ -936,6 +1365,10 @@
       )
     );
     main.append(textEl);
+    const mediaEl = renderPostAttachments(node);
+    if (mediaEl) {
+      main.append(mediaEl);
+    }
     if (!isDeleted) {
       const actions = el('div', 'comment-actions');
       const replyBtn = el('button', 'reply-button');
@@ -1157,12 +1590,20 @@
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
 
       // R1対策：要求開始後に認証操作（登録・ログイン・ログアウト・PW変更等）が確定していれば古い応答の user を破棄する
+      if (data.features && typeof data.features === 'object') {
+        state.features = {
+          ...state.features,
+          imageUploadEnabled: data.features.imageUploadEnabled !== false,
+        };
+      }
       if (reqAuthSeq === state.authSeq) {
         state.user = data.user || null;
         if (data.permissions && typeof data.permissions === 'object') {
           state.permissions = data.permissions;
         }
         syncAuthUI();
+      } else {
+        syncComposerMediaUI();
       }
 
       state.categories = Array.isArray(data.categories) ? data.categories : [];
@@ -1386,20 +1827,115 @@
       return;
     }
 
-    // 送信開始時点のスレッドID・返信先ID・名前・本文・認証意図をローカル定数に固定する
+    // 送信開始時点のスレッドID・返信先ID・名前・本文・添付画像・認証意図をローカル定数に固定する
     const submitThreadId = state.activeThreadId;
     const submitReplyId = state.replyTarget ? state.replyTarget.id : null;
     const submitAuthor = $('#author-name').value;
     const submitContent = rawContent;
+    const submitMediaDraft = state.mediaDraft;
+    const submitAltText = submitMediaDraft
+      ? ($('#media-alt-input')?.value ?? submitMediaDraft.altText ?? '').trim()
+      : '';
     const submitExpectAuth = Boolean(state.user);
     const submitExpectedUserId = state.user ? state.user.id : null;
 
+    if (submitMediaDraft) {
+      submitMediaDraft.altText = submitAltText;
+      if (!canUseImageUpload()) {
+        state.mediaError =
+          '現在、画像のアップロードは無効になっています。「添付を取り消す」を押すと文字のみで投稿できます。';
+        syncComposerMediaUI();
+        $('#media-remove-btn')?.focus({ preventScroll: true });
+        return;
+      }
+      if (countCodePoints(submitAltText) > MAX_ALT_TEXT_LENGTH) {
+        state.mediaError = `画像の説明は ${MAX_ALT_TEXT_LENGTH} 文字以内で入力してください。`;
+        syncComposerMediaUI();
+        $('#media-alt-input')?.focus();
+        return;
+      }
+    }
+
     state.isSubmitting = true;
+    state.mediaError = '';
     syncSubmitAvailability();
+    syncComposerMediaUI();
     $('#form-error').textContent = '';
 
     const reqAuthSeq = state.authSeq;
     try {
+      let postAttachments;
+      if (submitMediaDraft) {
+        const canReuseAsset =
+          submitMediaDraft.assetId &&
+          submitMediaDraft.ownerUserId === submitExpectedUserId &&
+          submitMediaDraft.expiresAt &&
+          Date.parse(submitMediaDraft.expiresAt) > Date.now() + 15_000;
+
+        let assetIdToAttach = canReuseAsset ? submitMediaDraft.assetId : null;
+        if (!assetIdToAttach) {
+          const upCtrl = new AbortController();
+          state.uploadAbortCtrl = upCtrl;
+          syncComposerMediaUI();
+          const upRes = await fetch('api/media/upload', {
+            method: 'POST',
+            credentials: 'same-origin',
+            signal: upCtrl.signal,
+            headers: {
+              'Content-Type': submitMediaDraft.file.type,
+              Accept: 'application/json',
+            },
+            body: submitMediaDraft.file,
+          });
+          state.uploadAbortCtrl = null;
+          const upData = await upRes.json().catch(() => ({}));
+          if (upRes.status === 401 && upData.code === 'SESSION_EXPIRED') {
+            if (reqAuthSeq === state.authSeq) {
+              commitAuthUser(null);
+              state.pendingSessionExpired = true;
+              state.pendingAuthChangedMessage = '';
+              syncAuthUI();
+            }
+            setText('#form-error', upData.error || SESSION_EXPIRED_ERROR);
+            $('#expired-relogin-btn')?.focus({ preventScroll: true });
+            return;
+          }
+          if (upRes.status === 403 && (upData.code === 'PASSWORD_CHANGE_REQUIRED' || upData.code === 'PERMISSION_DENIED')) {
+            await fetchCurrentUser();
+            state.mediaError = upData.error || '現在の権限・認証状態では画像をアップロードできません。';
+            syncComposerMediaUI();
+            return;
+          }
+          if (upRes.status === 503 && upData.code === 'IMAGE_UPLOAD_DISABLED') {
+            state.features.imageUploadEnabled = false;
+            state.mediaError = upData.error || '現在、画像アップロード機能を一時停止しています。';
+            syncComposerMediaUI();
+            return;
+          }
+          if (!upRes.ok) {
+            throw new Error(upData.error || `画像のアップロードに失敗しました (HTTP ${upRes.status})`);
+          }
+          assetIdToAttach = upData.asset_id;
+          submitMediaDraft.assetId = upData.asset_id;
+          submitMediaDraft.expiresAt = upData.expires_at;
+          submitMediaDraft.ownerUserId = submitExpectedUserId;
+          syncComposerMediaUI();
+        }
+        postAttachments = [{ asset_id: assetIdToAttach, alt_text: submitAltText }];
+      }
+
+      const postPayload = {
+        thread_id: submitThreadId,
+        parent_id: submitReplyId,
+        author_name: submitAuthor,
+        content: submitContent,
+        expect_auth: submitExpectAuth,
+        expected_user_id: submitExpectedUserId,
+      };
+      if (postAttachments) {
+        postPayload.attachments = postAttachments;
+      }
+
       const res = await fetch('api/posts', {
         method: 'POST',
         credentials: 'same-origin',
@@ -1407,14 +1943,7 @@
           'Content-Type': 'application/json',
           Accept: 'application/json',
         },
-        body: JSON.stringify({
-          thread_id: submitThreadId,
-          parent_id: submitReplyId,
-          author_name: submitAuthor,
-          content: submitContent,
-          expect_auth: submitExpectAuth,
-          expected_user_id: submitExpectedUserId,
-        }),
+        body: JSON.stringify(postPayload),
       });
       const data = await res.json().catch(() => ({}));
       if (res.status === 401 && data.code === 'SESSION_EXPIRED') {
@@ -1462,8 +1991,23 @@
 
       // 成功した送信先の下書きだけを消し、別スレッドや別の返信先での編集を保持する。
       const submittedDraft = state.drafts.get(submitThreadId);
-      if (submittedDraft?.content === submitContent && submittedDraft.replyId === submitReplyId) {
+      if (
+        submittedDraft &&
+        submittedDraft.content === submitContent &&
+        submittedDraft.replyId === submitReplyId &&
+        submittedDraft.mediaDraft === submitMediaDraft
+      ) {
         state.drafts.delete(submitThreadId);
+      }
+      if (submitMediaDraft) {
+        revokeMediaDraftUrl(submitMediaDraft);
+        if (state.mediaDraft === submitMediaDraft) {
+          state.mediaDraft = null;
+          state.mediaError = '';
+          const fileInput = $('#media-file-input');
+          if (fileInput) fileInput.value = '';
+          syncComposerMediaUI();
+        }
       }
       if (
         state.activeThreadId === submitThreadId &&
@@ -1480,7 +2024,7 @@
       // 送信対象スレッドをまだ表示中の場合のみドロワーを閉じて最新一覧を再取得する
       if (state.activeThreadId === submitThreadId && state.loadingThreadId === null) {
         const sameReplyTarget = (state.replyTarget?.id ?? null) === submitReplyId;
-        if (sameReplyTarget && $('#comment-body').value === '') {
+        if (sameReplyTarget && $('#comment-body').value === '' && !state.mediaDraft) {
           closeComposer({ restoreFocus: false, clearReply: true });
         }
         await loadThread(submitThreadId);
@@ -1494,13 +2038,19 @@
       }
       notify(`投稿 #${data.post.id} を書き込みました。`);
     } catch (err) {
+      if (err && err.name === 'AbortError') {
+        notify('画像のアップロードを取り消しました。');
+        return;
+      }
       $('#form-error').textContent =
         err instanceof TypeError
           ? '通信に失敗しました。オフラインまたはサーバー停止中の可能性があります。'
           : err.message;
     } finally {
+      state.uploadAbortCtrl = null;
       state.isSubmitting = false;
       syncSubmitAvailability();
+      syncComposerMediaUI();
     }
   }
 
@@ -1591,6 +2141,27 @@
           targetEl.scrollIntoView({ behavior: scrollBehavior(), block: 'center' });
           targetEl.classList.add('highlight-post');
           setTimeout(() => targetEl.classList.remove('highlight-post'), 1600);
+        }
+        return;
+      }
+
+      const revealBtn = e.target.closest('button[data-reveal-media]');
+      if (revealBtn) {
+        const assetId = revealBtn.dataset.revealMedia;
+        const postId = Number(revealBtn.dataset.postId);
+        const post = state.posts.find((p) => p.id === postId);
+        const att = post?.attachments?.find((a) => a.assetId === assetId);
+        if (assetId && att) {
+          state.revealedMediaIds.add(assetId);
+          const placeholder = revealBtn.closest('.post-media-placeholder');
+          const fig = createPostMediaFigure(att, { eager: true });
+          if (placeholder) {
+            placeholder.replaceWith(fig);
+            const focusEl = fig.classList.contains('is-error')
+              ? fig.querySelector('.post-media-retry-btn')
+              : fig.querySelector('.post-media-zoom-btn');
+            focusEl?.focus({ preventScroll: true });
+          }
         }
       }
     };
@@ -1973,10 +2544,88 @@
     bindPrefButtons('data-set-font', (d) => {
       state.prefs.font = Number(d.setFont);
     });
+    document.querySelectorAll('button[data-set-image-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextMode = ALLOWED_IMAGE_MODES.includes(btn.dataset.setImageMode)
+          ? btn.dataset.setImageMode
+          : 'partial';
+        state.prefs.imageMode = nextMode;
+        if (nextMode === 'none') {
+          state.revealedMediaIds.clear();
+        }
+        applyPreferences(true);
+        renderAllPosts();
+      });
+    });
     $('#comment-background').addEventListener('change', (e) => {
       state.prefs.background = e.target.checked;
       applyPreferences(true);
     });
+
+    // 画像添付コントロール
+    $('#media-pick-btn')?.addEventListener('click', () => {
+      if (!canUseImageUpload() || state.isSubmitting) return;
+      $('#media-file-input')?.click();
+    });
+    $('#media-file-input')?.addEventListener('change', (e) => {
+      const file = e.target.files?.[0] || null;
+      handleMediaFileSelected(file);
+    });
+    $('#media-remove-btn')?.addEventListener('click', () => {
+      clearMediaDraft({ revoke: true, restoreFocusToPick: true });
+    });
+    $('#media-alt-input')?.addEventListener('input', (e) => {
+      if (state.mediaDraft) {
+        state.mediaDraft.altText = e.target.value;
+      }
+      if (state.mediaError) {
+        state.mediaError = '';
+        syncComposerMediaUI();
+      }
+    });
+
+    // 画像拡大 Lightbox ダイアログ
+    const lightboxDialog = $('#image-lightbox');
+    const lightboxImg = $('#lightbox-img');
+    const lightboxError = $('#lightbox-error');
+    const lightboxStage = $('#lightbox-stage');
+    lightboxImg?.addEventListener('load', () => {
+      lightboxStage?.removeAttribute('aria-busy');
+      if (lightboxError) lightboxError.hidden = true;
+    });
+    lightboxImg?.addEventListener('error', () => {
+      lightboxStage?.removeAttribute('aria-busy');
+      if (lightboxImg) lightboxImg.hidden = true;
+      if (lightboxError) lightboxError.hidden = false;
+    });
+    $('#lightbox-retry')?.addEventListener('click', () => {
+      if (state.lightboxAsset) {
+        loadLightboxImage(state.lightboxAsset);
+      }
+    });
+    $('#lightbox-close')?.addEventListener('click', closeLightbox);
+    lightboxDialog?.addEventListener('click', (e) => {
+      if (e.target === lightboxDialog) {
+        closeLightbox();
+      }
+    });
+    lightboxDialog?.addEventListener('close', () => {
+      lightboxStage?.removeAttribute('aria-busy');
+      if (lightboxImg) {
+        lightboxImg.removeAttribute('src');
+        lightboxImg.removeAttribute('srcset');
+        lightboxImg.hidden = false;
+      }
+      if (lightboxError) lightboxError.hidden = true;
+      state.lightboxAsset = null;
+      const restoreTarget = state.lightboxTriggerEl;
+      state.lightboxTriggerEl = null;
+      if (restoreTarget && document.contains(restoreTarget)) {
+        restoreTarget.focus({ preventScroll: true });
+      }
+    });
+
+    window.addEventListener('pagehide', revokeAllDraftMediaUrls);
 
     // 使い方ダイアログ
     for (const sel of ['#guide-open', '#sidebar-guide', '#footer-guide']) {
@@ -1999,7 +2648,7 @@
 
     // キーボード操作（Esc でパネルを閉じる ＆ 開いているパネル内で Tab / Shift+Tab を循環させる）
     document.addEventListener('keydown', (e) => {
-      if ($('#guide-dialog').open) return;
+      if ($('#guide-dialog').open || $('#image-lightbox')?.open) return;
 
       if (e.key === 'Escape') {
         if (state.authOpen) {

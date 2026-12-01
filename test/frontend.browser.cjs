@@ -9,10 +9,14 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
 const { setTimeout: delay } = require('node:timers/promises');
+const sharp = require('sharp');
 const { createBoardDb } = require('../src/db');
 const { runSeed } = require('../src/seed');
 const { createApp } = require('../src/app');
 const { createScryptQueue } = require('../src/auth');
+const { createLocalStorageAdapter } = require('../src/storage');
+const { createImageQueue } = require('../src/media');
+const { createMediaDeleteJournal } = require('../src/media_journal');
 
 test('実ブラウザで下書き・遅延応答・入力シートを検証する', { timeout: 90000 }, async (t) => {
   const browserPath = process.env.CHROME_PATH || [
@@ -23,18 +27,29 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
   ].find((candidate) => fs.existsSync(candidate));
   assert.ok(browserPath, 'Chrome/Edgeが必要です。CHROME_PATHに実行ファイルを指定してください。');
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'board-browser-test-'));
+  const assetsDir = path.join(profile, 'assets');
+  const journalPath = path.join(profile, 'media_delete_journal.jsonl');
   const db = createBoardDb({ dbPath: ':memory:' });
   runSeed(db);
+  const mediaStorage = createLocalStorageAdapter({ rootDir: assetsDir, envName: 'test' });
+  const mediaJournal = createMediaDeleteJournal({ journalPath });
+  const imageQueue = createImageQueue({ configureOnInit: false });
   const server = createApp({
     db,
     idSecret: 'frontend_browser_test_secret_32chars',
     devInsecureCookie: true,
     authRateLimitMaxPerIp: 100,
+    mediaStorage,
+    mediaJournal,
+    imageQueue,
+    mediaQuotas: { cooldownSeconds: 0 },
     quiet: true,
   });
   let holdPostResponse = false;
   let finishPost = null;
   let failThread = null;
+  let failMediaGetStatus = 0;
+  const seenMediaRequests = [];
   let bootstrapDelayMs = 0;
   let holdBootstrap = false;
   let finishBootstrap = null;
@@ -102,6 +117,26 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
       res.writeHead = function (status, ...args) {
         return originalWriteHead.call(res, 503, ...args);
       };
+    }
+    if (req.url.includes('/api/media/')) {
+      seenMediaRequests.push({ method: req.method, url: req.url });
+      if (failMediaGetStatus && req.method === 'GET') {
+        const faultStatus = failMediaGetStatus;
+        const origWriteHead = res.writeHead;
+        const origEnd = res.end;
+        res.writeHead = function (status, ...args) {
+          return origWriteHead.call(res, faultStatus, {
+            'Content-Type': 'text/plain',
+            'Cache-Control': 'no-store',
+          });
+        };
+        res.write = function () {
+          return true;
+        };
+        res.end = function () {
+          return origEnd.call(res, 'injected fault');
+        };
+      }
     }
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -186,6 +221,19 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
     await waitFor("document.querySelector('#thread-title').textContent === " + JSON.stringify(title));
   }
   await send('Runtime.enable');
+  await send('Page.enable');
+  await send('DOM.enable');
+  await send('Page.addScriptToEvaluateOnNewDocument', {
+    source: `
+      window.__cspViolations = [];
+      window.addEventListener('securitypolicyviolation', (ev) => {
+        window.__cspViolations.push({
+          directive: ev.violatedDirective,
+          blockedURI: ev.blockedURI,
+        });
+      });
+    `,
+  });
   await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
   await send('Page.navigate', { url });
   await waitFor("document.querySelector('#thread-title')?.textContent === '雑談'");
@@ -1124,7 +1172,7 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
     await waitFor("!document.querySelector('#auth-sheet').classList.contains('is-open')");
   });
 
-  await t.test('レビュー回帰(R1): 古いbootstrap応答が登録・ログアウト後の認証表示を上書きしないこと・版表示v1.2.0確認', async () => {
+  await t.test('レビュー回帰(R1): 古いbootstrap応答が登録・ログアウト後の認証表示を上書きしないこと・版表示v1.3.0確認', async () => {
     const setField = async (selector, value) => {
       await evaluate(
         `document.querySelector(${JSON.stringify(selector)}).value = ${JSON.stringify(value)};` +
@@ -1190,15 +1238,15 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
     assert.equal(await evaluate("document.querySelector('#auth-open-label').textContent"), 'ログイン');
     assert.equal(await evaluate("fetch('api/auth/me').then((r) => r.json()).then((d) => d.user)"), null);
 
-    // 3. 版表示が v1.2.0 に統一され v1.1.0 / v1.0.1 / v0.5 が残っていないこと
+    // 3. 版表示が v1.3.0 に統一され旧版文字列が残っていないこと
     const versionText = await evaluate(`({
       sidebar: document.querySelector('.sidebar-bottom')?.textContent || '',
       footer: document.querySelector('.page-footer')?.textContent || '',
       badge: document.querySelector('.footer-version')?.textContent || '',
     })`);
-    assert.ok(versionText.sidebar.includes('v1.2.0') && !versionText.sidebar.includes('v1.1.0') && !versionText.sidebar.includes('v1.0.1') && !versionText.sidebar.includes('v0.5'), JSON.stringify(versionText));
-    assert.ok(versionText.footer.includes('v1.2.0') && !versionText.footer.includes('v1.1.0') && !versionText.footer.includes('v1.0.1') && !versionText.footer.includes('v0.5'), JSON.stringify(versionText));
-    assert.ok(versionText.badge.includes('v1.2.0') && !versionText.badge.includes('v1.1.0') && !versionText.badge.includes('v1.0.1') && !versionText.badge.includes('v0.5'), JSON.stringify(versionText));
+    assert.ok(versionText.sidebar.includes('v1.3.0') && !versionText.sidebar.includes('v1.2.0') && !versionText.sidebar.includes('v1.1.0') && !versionText.sidebar.includes('v1.0.1') && !versionText.sidebar.includes('v0.5'), JSON.stringify(versionText));
+    assert.ok(versionText.footer.includes('v1.3.0') && !versionText.footer.includes('v1.2.0') && !versionText.footer.includes('v1.1.0') && !versionText.footer.includes('v1.0.1') && !versionText.footer.includes('v0.5'), JSON.stringify(versionText));
+    assert.ok(versionText.badge.includes('v1.3.0') && !versionText.badge.includes('v1.2.0') && !versionText.badge.includes('v1.1.0') && !versionText.badge.includes('v1.0.1') && !versionText.badge.includes('v0.5'), JSON.stringify(versionText));
   });
 
   await t.test('実機回帰(ID14): 別タブログアウトでCookie消失後の送信が暗黙匿名化されず下書き保持→再ログイン継続できること', async () => {
@@ -3022,6 +3070,247 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
         audit: { actorType: 'cli', actorUsername: 'test-cleanup' },
       });
     }
+  });
+
+  await t.test('Step 3 Phase 3-3 (Browser E2E): 画像添付・blobプレビュー・3モード省データ(partial=0回/all/none)・実幅srcset・Lightbox・再試行・権限・privacy v1.1・キルスイッチUI', async () => {
+    const setField = async (selector, value) => {
+      await evaluate(
+        `document.querySelector(${JSON.stringify(selector)}).value = ${JSON.stringify(value)};` +
+          `document.querySelector(${JSON.stringify(selector)}).dispatchEvent(new Event('input', { bubbles: true }));`
+      );
+    };
+    const attachInputFile = async (filePath) => {
+      const doc = await send('DOM.getDocument', { depth: -1 });
+      const node = await send('DOM.querySelector', {
+        nodeId: doc.root.nodeId,
+        selector: '#media-file-input',
+      });
+      assert.ok(node.nodeId > 0, '#media-file-input ノードが必要です');
+      await send('DOM.setFileInputFiles', {
+        nodeId: node.nodeId,
+        files: [filePath],
+      });
+    };
+
+    // 回転Orientation=6 JPEG (2000x1000 -> 回転後 640x1280 md / 240x480 sm) をテスト専用プロファイル内へ生成
+    const sampleJpegPath = path.join(profile, 'sample_portrait_exif6.jpg');
+    const sampleJpegBuf = await sharp({
+      create: { width: 2000, height: 1000, channels: 3, background: { r: 70, g: 135, b: 215 } },
+    })
+      .withMetadata({ orientation: 6, exif: { IFD0: { Make: 'E2ECam' } } })
+      .jpeg({ quality: 82 })
+      .toBuffer();
+    fs.writeFileSync(sampleJpegPath, sampleJpegBuf);
+
+    // 1. ゲスト時は画像添付ボタン無効・案内表示を確認してから、一般会員として新規登録
+    await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+    await evaluate(`
+      (async () => {
+        await fetch('api/auth/logout', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        localStorage.removeItem('community-board-prefs-v1');
+      })()
+    `);
+    await send('Page.navigate', { url: url + '?p33Start=1#thread-1' });
+    await waitFor("document.querySelector('#thread-title')?.textContent === '雑談' && document.querySelector('#auth-open-label')?.textContent === 'ログイン'");
+    assert.equal(await evaluate("document.documentElement.dataset.imageMode"), 'partial');
+
+    await click('#write-comment');
+    await waitFor("document.querySelector('#composer-drawer').classList.contains('is-open')");
+    assert.equal(await evaluate("document.querySelector('#composer-media-notice').hidden"), false);
+    assert.equal(await evaluate("document.querySelector('#media-pick-btn').disabled"), true);
+    await click('#composer-close');
+    await waitFor("!document.querySelector('#composer-drawer').classList.contains('is-open')");
+
+    await click('#auth-open');
+    await waitFor("document.querySelector('#auth-sheet').classList.contains('is-open')");
+    await click('#auth-tab-register');
+    await setField('#register-username', 'media_e2e_user');
+    await setField('#register-password', 'media-e2e-pass-1234');
+    await setField('#register-password-confirm', 'media-e2e-pass-1234');
+    await evaluate("document.querySelector('#register-form').requestSubmit()");
+    await waitFor("document.querySelector('#auth-open-label')?.textContent === 'media_e2e_user' && !document.querySelector('#auth-sheet').classList.contains('is-open')");
+
+    // 2. 会員でファイル選択 -> blob:プレビュー(事前通信0回) -> 取消とフォーカス復帰 -> 再選択+alt_text+送信
+    seenMediaRequests.length = 0;
+    await click('#write-comment');
+    await waitFor("document.querySelector('#composer-drawer').classList.contains('is-open')");
+    assert.equal(await evaluate("document.querySelector('#composer-media-notice').hidden"), true);
+    assert.equal(await evaluate("document.querySelector('#media-pick-btn').disabled"), false);
+
+    await attachInputFile(sampleJpegPath);
+    await waitFor("!document.querySelector('#composer-media-preview').hidden");
+    assert.equal(await evaluate("document.querySelector('#composer-media-thumb').getAttribute('src')?.startsWith('blob:')"), true);
+    assert.equal(seenMediaRequests.length, 0, '送信前は api/media/upload を呼ばないこと');
+
+    await click('#media-remove-btn');
+    await waitFor("document.querySelector('#composer-media-preview').hidden");
+    assert.equal(await evaluate("document.activeElement?.id"), 'media-pick-btn');
+
+    await attachInputFile(sampleJpegPath);
+    await waitFor("!document.querySelector('#composer-media-preview').hidden");
+    await write('Phase3-3 画像UI結合検証');
+    await setField('#media-alt-input', 'テスト編成スクショ');
+    await evaluate("document.querySelector('#comment-form').requestSubmit()");
+    await waitFor("!document.querySelector('#composer-drawer').classList.contains('is-open') && document.querySelector('#comments')?.textContent.includes('Phase3-3 画像UI結合検証')");
+
+    // 3. Cold Cache (既定 partial) リロード: /api/media 要求 0 回＆<img>未生成＆ボタンクリックで実幅 srcset (240w, 640w) 読込
+    seenMediaRequests.length = 0;
+    await evaluate("localStorage.removeItem('community-board-prefs-v1')");
+    await send('Page.navigate', { url: url + '?p33ColdPartial=1#thread-1' });
+    await waitFor("document.querySelector('#comments')?.textContent.includes('Phase3-3 画像UI結合検証')");
+    assert.equal(seenMediaRequests.length, 0, 'partial 既定時は初回画像通信 0 回であること');
+    const partialDom = await evaluate(`({
+      imgCount: document.querySelectorAll('#comments img').length,
+      btnText: document.querySelector('#comments .post-media-reveal-btn')?.textContent || '',
+      hasRatioSvg: Boolean(document.querySelector('#comments .post-media-ratio-guide')),
+      cspCount: (window.__cspViolations || []).length
+    })`);
+    assert.equal(partialDom.imgCount, 0);
+    assert.ok(partialDom.btnText.includes('画像を表示') && partialDom.btnText.includes('640 × 1280') && partialDom.btnText.includes('テスト編成スクショ'), JSON.stringify(partialDom));
+    assert.equal(partialDom.hasRatioSvg, true);
+    assert.equal(partialDom.cspCount, 0);
+
+    await click('#comments .post-media-reveal-btn');
+    await waitFor("document.querySelector('#comments .post-media-figure:not(.is-loading) img.post-media-img')?.naturalWidth > 0");
+    const revealedInfo = await evaluate(`({
+      srcset: document.querySelector('#comments img.post-media-img')?.getAttribute('srcset') || '',
+      alt: document.querySelector('#comments img.post-media-img')?.getAttribute('alt') || '',
+      widthAttr: document.querySelector('#comments img.post-media-img')?.getAttribute('width'),
+      heightAttr: document.querySelector('#comments img.post-media-img')?.getAttribute('height'),
+      activeClass: document.activeElement?.className || '',
+      cspCount: (window.__cspViolations || []).length
+    })`);
+    assert.ok(revealedInfo.srcset.includes('240w') && revealedInfo.srcset.includes('640w'), revealedInfo.srcset);
+    assert.equal(revealedInfo.alt, 'テスト編成スクショ');
+    assert.equal(revealedInfo.widthAttr, '640');
+    assert.equal(revealedInfo.heightAttr, '1280');
+    assert.ok(revealedInfo.activeClass.includes('post-media-zoom-btn'));
+    assert.equal(revealedInfo.cspCount, 0);
+
+    // 4. Lightbox 拡大・Escape クローズで src 除去とフォーカス復帰
+    await click('#comments .post-media-zoom-btn');
+    await waitFor("document.querySelector('#image-lightbox').open && document.querySelector('#lightbox-img').naturalWidth > 0");
+    assert.equal(await evaluate("document.querySelector('#lightbox-caption').textContent"), 'テスト編成スクショ');
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await waitFor("!document.querySelector('#image-lightbox').open && !document.querySelector('#lightbox-img').hasAttribute('src')");
+    assert.equal(await evaluate("document.querySelector('#lightbox-img').hasAttribute('src')"), false);
+    assert.equal(await evaluate("document.querySelector('#lightbox-img').hasAttribute('srcset')"), false);
+    assert.ok((await evaluate("document.activeElement?.className || ''")).includes('post-media-zoom-btn'));
+
+    // 5. all モード自動読込 -> none モードリロード時 0 回通信
+    await click('#settings-open');
+    await waitFor("document.querySelector('#settings-sheet').classList.contains('is-open')");
+    await click('button[data-set-image-mode="all"]');
+    await click('#settings-close');
+    await waitFor("!document.querySelector('#settings-sheet').classList.contains('is-open')");
+
+    await send('Page.navigate', { url: url + '?p33ModeAll=1#thread-1' });
+    await waitFor("document.querySelector('#comments .post-media-figure:not(.is-loading) img.post-media-img')?.naturalWidth > 0");
+    assert.equal(await evaluate("document.documentElement.dataset.imageMode"), 'all');
+
+    await click('#settings-open');
+    await waitFor("document.querySelector('#settings-sheet').classList.contains('is-open')");
+    await click('button[data-set-image-mode="none"]');
+    await click('#settings-close');
+    await waitFor("!document.querySelector('#settings-sheet').classList.contains('is-open')");
+
+    seenMediaRequests.length = 0;
+    await send('Page.navigate', { url: url + '?p33ModeNone=1#thread-1' });
+    await waitFor("document.querySelector('#comments')?.textContent.includes('Phase3-3 画像UI結合検証')");
+    assert.equal(seenMediaRequests.length, 0, 'none モードでは画像通信 0 回であること');
+    assert.equal(await evaluate("document.querySelectorAll('#comments img').length"), 0);
+    assert.ok((await evaluate("document.querySelector('#comments .post-media-hidden-note')?.textContent || ''")).includes('非表示モード'));
+
+    // 6. 読込失敗時のエラー表示と「再試行」復旧
+    await click('#settings-open');
+    await waitFor("document.querySelector('#settings-sheet').classList.contains('is-open')");
+    await click('button[data-set-image-mode="all"]');
+    await click('#settings-close');
+    await waitFor("!document.querySelector('#settings-sheet').classList.contains('is-open')");
+    failMediaGetStatus = 503;
+    try {
+      await send('Page.navigate', { url: url + '?p33Retry=1#thread-1' });
+      await waitFor("document.querySelector('#comments .post-media-error')?.hidden === false");
+    } finally {
+      failMediaGetStatus = 0;
+    }
+    await click('#comments .post-media-retry-btn');
+    await waitFor("document.querySelector('#comments .post-media-figure:not(.is-error) img.post-media-img')?.naturalWidth > 0");
+
+    // 7. user.upload_image = false 時は案内表示のみ無効化し文字投稿は継続できること
+    db.updateRolePermissions({
+      role: 'user',
+      permissions: { create_post: true, upload_image: false },
+      audit: { actorType: 'cli', actorUsername: 'test-p33' },
+    });
+    try {
+      await click('#reload-thread');
+      await waitFor("document.querySelector('#write-comment')");
+      await click('#write-comment');
+      await waitFor("document.querySelector('#composer-drawer').classList.contains('is-open')");
+      await waitFor("!document.querySelector('#composer-media-notice').hidden && document.querySelector('#media-pick-btn').disabled");
+      await write('upload_image OFF 時でも文字投稿可能');
+      await evaluate("document.querySelector('#comment-form').requestSubmit()");
+      await waitFor("!document.querySelector('#composer-drawer').classList.contains('is-open') && document.querySelector('#comments')?.textContent.includes('upload_image OFF 時でも文字投稿可能')");
+    } finally {
+      db.updateRolePermissions({
+        role: 'user',
+        permissions: { create_post: true, upload_image: true },
+        audit: { actorType: 'cli', actorUsername: 'test-p33' },
+      });
+    }
+
+    // 8. キルスイッチ (ENABLE_IMAGE_UPLOAD=false) UI 表示と文字投稿継続
+    const ksServer = createApp({
+      db,
+      idSecret: 'frontend_browser_ks_secret_32chars!',
+      devInsecureCookie: true,
+      enableImageUpload: false,
+      quiet: true,
+    });
+    await new Promise((resolve) => ksServer.listen(0, '127.0.0.1', resolve));
+    try {
+      const ksUrl = 'http://127.0.0.1:' + ksServer.address().port + '/board/';
+      await send('Page.navigate', { url: ksUrl + '#thread-1' });
+      await waitFor("document.querySelector('#thread-title')?.textContent === '雑談'");
+      await click('#write-comment');
+      await waitFor("document.querySelector('#composer-drawer').classList.contains('is-open')");
+      assert.equal(await evaluate("document.querySelector('#composer-media-controls').hidden"), true);
+      assert.ok((await evaluate("document.querySelector('#composer-media-notice').textContent")).includes('一時停止'));
+      assert.equal(await evaluate("(window.__cspViolations || []).length"), 0);
+    } finally {
+      if (typeof ksServer.closeAllConnections === 'function') ksServer.closeAllConnections();
+      await new Promise((resolve) => ksServer.close(resolve));
+    }
+
+    // 9. 管理画面の「画像1枚添付」表示・v1.3.0 表記・privacy.html v1.1（320px/1280px はみ出しゼロ）
+    await send('Page.navigate', { url: url + 'privacy.html' });
+    await waitFor("document.querySelector('.footer-version')?.textContent === 'PRIVACY POLICY v1.1'");
+    assert.ok((await evaluate("document.querySelector('.privacy-meta')?.textContent || ''")).includes('2026-12-01'));
+    assert.equal(await evaluate("document.documentElement.scrollWidth <= window.innerWidth"), true);
+    await send('Emulation.setDeviceMetricsOverride', { width: 320, height: 640, deviceScaleFactor: 2, mobile: true });
+    assert.equal(await evaluate("document.documentElement.scrollWidth <= window.innerWidth"), true);
+    await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+
+    await send('Page.navigate', { url: url + '#thread-1' });
+    await waitFor("document.querySelector('#thread-title')?.textContent === '雑談'");
+    await evaluate(`
+      (async () => {
+        await fetch('api/auth/login', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ username: 'race_reg_user', password: 'race-reg-pass-1234' }),
+        });
+      })()
+    `);
+    await send('Page.navigate', { url: url + 'admin.html' });
+    await waitFor("!document.querySelector('#admin-workspace')?.hidden");
+    assert.ok((await evaluate("document.querySelector('.demo-note')?.textContent || ''")).includes('v1.3.0'));
+    await click('button[data-page="posts"]');
+    await waitFor("document.querySelector('#mod-posts-list')?.textContent.includes('画像1枚添付')");
+    assert.equal(await evaluate("(window.__cspViolations || []).length"), 0);
   });
 
   if (process.env.FRONTEND_ARTIFACT_DIR) {

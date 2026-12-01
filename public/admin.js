@@ -71,7 +71,7 @@
     { key: 'create_post', label: '通常投稿・返信の作成', desc: '即座に一般画面と投稿APIへ反映されます' },
     { key: 'create_thread', label: 'スレッドの新規作成', desc: 'Step 2時点は管理者限定（将来解放用の権限枠）' },
     { key: 'pin_post', label: '投稿ツリーのピン留め', desc: 'Step 2時点は管理者限定（将来解放用の権限枠）' },
-    { key: 'upload_image', label: '画像のアップロード', desc: 'Step 3（画像投稿MVP）導入後に適用されます' },
+    { key: 'upload_image', label: '画像のアップロード', desc: '会員投稿時の静止画1枚添付に即時適用されます（文字投稿は別途制御）' },
   ];
 
   const $ = (sel) => document.querySelector(sel);
@@ -787,6 +787,9 @@
       ];
       if (post.is_member) metaParts.push('会員');
       if (post.is_pinned) metaParts.push('固定');
+      if (Array.isArray(post.attachments) && post.attachments.length > 0) {
+        metaParts.push(`画像${post.attachments.length}枚添付`);
+      }
       if (post.parent_id) metaParts.push(`返信先:#${post.parent_id}`);
       mainCol.append(el('small', '', metaParts.join(' · ')));
 

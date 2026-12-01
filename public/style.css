@@ -872,7 +872,8 @@ legend {
 }
 
 .theme-options button[aria-pressed="true"],
-.font-options button[aria-pressed="true"] {
+.font-options button[aria-pressed="true"],
+.image-mode-options button[aria-pressed="true"] {
   border-color: var(--accent);
   box-shadow: inset 0 0 0 1px var(--accent);
   color: var(--accent-ink);
@@ -883,6 +884,42 @@ legend {
 .font-options button[aria-pressed="true"]::before {
   content: "✓ ";
   font-size: 10px;
+}
+
+.image-mode-fieldset {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.image-mode-options {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.image-mode-options button {
+  padding: 8px 6px;
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  font-size: 11.5px;
+  text-align: center;
+  background: var(--surface);
+  color: var(--ink);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-height: 44px;
+}
+.image-mode-options button small {
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--muted);
+}
+.settings-subnote {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.5;
 }
 
 .theme-preview {
@@ -2144,6 +2181,288 @@ dialog::backdrop {
 .toast.visible {
   opacity: 1;
   transform: translate(-50%, 0);
+}
+
+/* ---------------------------------------------------------------------
+ * 8b. 投稿画像添付フォーム・省データ段階表示・拡大 Lightbox
+ * --------------------------------------------------------------------- */
+.composer-media-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface-alt);
+}
+.composer-media-notice {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+.composer-media-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.composer-media-controls[hidden],
+.composer-media-preview[hidden],
+.composer-media-notice[hidden],
+.post-media-zoom-btn[hidden],
+.post-media-error[hidden],
+.lightbox-img[hidden],
+.lightbox-error[hidden] {
+  display: none;
+}
+.media-file-hint {
+  font-size: 11px;
+  color: var(--muted);
+}
+.composer-media-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.composer-media-preview-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.composer-media-thumb {
+  width: 72px;
+  height: 72px;
+  object-fit: cover;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  flex-shrink: 0;
+}
+.composer-media-meta-col {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+.composer-media-meta {
+  font-size: 11.5px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.composer-alt-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--ink);
+}
+.composer-alt-field input {
+  width: 100%;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--control-border);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12.5px;
+}
+.composer-alt-hint {
+  font-size: 10.5px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.post-media-list {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 100%;
+}
+.post-media-placeholder {
+  position: relative;
+  width: 100%;
+  max-width: 420px;
+  min-height: 92px;
+  max-height: 360px;
+  overflow: hidden;
+  border: 1px dashed var(--control-border);
+  border-radius: 8px;
+  background: var(--surface-alt);
+}
+.post-media-ratio-guide {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 360px;
+  pointer-events: none;
+}
+.post-media-reveal-btn {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  padding: 12px;
+  background: transparent;
+  color: var(--ink);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  text-align: center;
+  cursor: pointer;
+}
+.post-media-reveal-btn:hover {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.post-media-reveal-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 700;
+}
+.post-media-reveal-meta {
+  font-size: 11px;
+  color: var(--muted);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.post-media-figure {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 100%;
+}
+.post-media-figure.is-loading .post-media-zoom-btn {
+  min-height: 120px;
+}
+.post-media-zoom-btn {
+  display: inline-block;
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-alt);
+  cursor: zoom-in;
+  overflow: hidden;
+}
+.post-media-zoom-btn:hover {
+  border-color: var(--accent);
+}
+.post-media-img {
+  display: block;
+  max-width: 100%;
+  width: auto;
+  height: auto;
+  max-height: 440px;
+  border-radius: 7px;
+}
+.post-media-error {
+  padding: 10px 12px;
+  border: 1px solid var(--danger-line);
+  border-radius: 7px;
+  background: var(--danger-bg);
+  color: var(--danger-ink);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.post-media-caption {
+  font-size: 11.5px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.post-media-hidden-note {
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-alt);
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.image-lightbox {
+  margin: auto;
+  width: min(94vw, 960px);
+  max-width: calc(100vw - 24px);
+  max-height: calc(100dvh - 24px);
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
+}
+.image-lightbox::backdrop {
+  background: rgba(12, 16, 26, 0.72);
+}
+.lightbox-surface {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  max-height: calc(100dvh - 28px);
+}
+.lightbox-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.lightbox-caption {
+  font-size: 13px;
+  font-weight: 700;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.lightbox-stage {
+  display: grid;
+  place-items: center;
+  min-height: 160px;
+  max-height: calc(100dvh - 140px);
+  overflow: auto;
+  background: var(--surface-alt);
+  border-radius: 7px;
+  padding: 8px;
+}
+.lightbox-img {
+  display: block;
+  max-width: 100%;
+  max-height: calc(100dvh - 160px);
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
+.lightbox-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 20px;
+  color: var(--danger-ink);
+  font-size: 13px;
+  text-align: center;
+}
+.lightbox-meta {
+  font-size: 11.5px;
+  color: var(--muted);
+  text-align: right;
 }
 
 /* ---------------------------------------------------------------------
