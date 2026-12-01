@@ -1054,4 +1054,97 @@ test('Step 3-4 回帰 (4/4): 削除ジャーナル書込失敗時に journalWrit
   assert.equal(delThreadRes.status, 200);
   assert.equal((await fetch(`${ctx.baseUrl}/api/media/${a2.asset_id}/sm`)).status, 404);
   assert.equal(ctx.server.getMediaMetrics().journalWriteErrors, 2);
+  assert.equal(ctx.server.getMediaMetrics().pendingDeleteJournalOutbox, 2);
+});
+
+test('Step 3-4 回帰 (5/5 P2-3): 受付時の全件走査ゼロ・deleting容量予算計上・600ファイル環境での通常閲覧p95確認', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'basic-board-p23-perf-'));
+  const assetsDir = path.join(tmpDir, 'assets');
+  const baseStorage = createLocalStorageAdapter({ rootDir: assetsDir, envName: 'test' });
+
+  // 600個の合成画像ファイルをストレージ配下へ事前配置
+  for (let i = 0; i < 600; i += 1) {
+    const dir = path.join(assetsDir, 'test', 'post', '202611', `00000000000000000000${String(i).padStart(4, '0')}`);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'sm.webp'), Buffer.alloc(128, 1));
+  }
+
+  let diskHealthCalls = 0;
+  const spiedStorage = {
+    ...baseStorage,
+    measureDiskHealth() {
+      diskHealthCalls += 1;
+      return baseStorage.measureDiskHealth();
+    },
+  };
+
+  let fakeNowMs = Date.parse('2026-12-01T18:00:00.000Z');
+  const ctx = await startMediaTestServer({
+    nowFn: () => new Date(fakeNowMs),
+    mediaStorage: spiedStorage,
+    mediaQuotas: {
+      cooldownSeconds: 15,
+      maxTotalStorageBytes: 2_500_000,
+    },
+  });
+  t.after(async () => {
+    await ctx.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // 起動・定期キャッシュ更新は非受付経路で measureDiskHealth を使う
+  ctx.server.refreshDiskUsageCache();
+  assert.equal(diskHealthCalls, 1);
+  diskHealthCalls = 0;
+
+  // 600ファイル存在下での通常閲覧 p95 測定
+  const latencies = [];
+  for (let i = 0; i < 30; i += 1) {
+    const t0 = performance.now();
+    const res = await fetch(`${ctx.baseUrl}/api/bootstrap`);
+    assert.equal(res.status, 200);
+    await res.arrayBuffer();
+    latencies.push(performance.now() - t0);
+  }
+  latencies.sort((a, b) => a - b);
+  const p95 = latencies[Math.floor(latencies.length * 0.95) - 1];
+  assert.ok(p95 < 100, `Expected bootstrap p95 < 100ms with 600 files, got ${p95.toFixed(2)}ms`);
+
+  // 受付経路でのアップロード成功・429クールダウン拒否のいずれも measureDiskHealth を呼ばないこと
+  const tinyPng = await makeTinyPng();
+  const u1 = ctx.createSessionForUser({ username: 'p23_u1', role: 'user', nowIso: new Date(fakeNowMs).toISOString() });
+  const u2 = ctx.createSessionForUser({ username: 'p23_u2', role: 'user', nowIso: new Date(fakeNowMs).toISOString() });
+
+  const upOk = await fetch(`${ctx.baseUrl}/api/media/upload`, {
+    method: 'POST',
+    headers: { Origin: ctx.baseUrl, Cookie: u1.cookie, 'Content-Type': 'image/png' },
+    body: tinyPng,
+  });
+  assert.equal(upOk.status, 201);
+  assert.equal(diskHealthCalls, 0);
+
+  const upCd = await fetch(`${ctx.baseUrl}/api/media/upload`, {
+    method: 'POST',
+    headers: { Origin: ctx.baseUrl, Cookie: u1.cookie, 'Content-Type': 'image/png' },
+    body: tinyPng,
+  });
+  assert.equal(upCd.status, 429);
+  assert.equal(diskHealthCalls, 0);
+
+  // deleting 状態アセットの stored_bytes も全体予算に含まれて 503 拒否されること
+  const deletingAssetId = 'deadbeef0000000000000001';
+  const nowIso = new Date(fakeNowMs).toISOString();
+  ctx.db.execRawForTesting(
+    `INSERT INTO media_assets (id, kind, storage, status, uploader_user_id, uploader_ip_hash, stored_bytes, key_prefix, created_at, updated_at)
+     VALUES (?, 'post', 'local', 'deleting', ?, '0123456789abcdef0123456789abcdef', ?, 'test/post/202612', ?, ?)`,
+    [deletingAssetId, u2.user.id, 1_000_000, nowIso, nowIso]
+  );
+  const upCapExceeded = await fetch(`${ctx.baseUrl}/api/media/upload`, {
+    method: 'POST',
+    headers: { Origin: ctx.baseUrl, Cookie: u2.cookie, 'Content-Type': 'image/png' },
+    body: tinyPng,
+  });
+  assert.equal(upCapExceeded.status, 503);
+  assert.equal((await upCapExceeded.json()).code, 'MEDIA_STORAGE_LIMIT_EXCEEDED');
+  assert.equal(diskHealthCalls, 0);
 });

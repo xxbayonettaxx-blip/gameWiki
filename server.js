@@ -17,7 +17,11 @@ const { PROJECT_ROOT, createBoardDb, resolveProjectDbPath } = require('./src/db'
 const { DEFAULT_PUBLIC_DIR, createApp } = require('./src/app');
 const { resolveAssetsDir, createLocalStorageAdapter } = require('./src/storage');
 const { DEFAULT_MEDIA_CONFIG, createImageQueue, runMediaGc } = require('./src/media');
-const { createMediaDeleteJournal, resolveDeleteJournalPath } = require('./src/media_journal');
+const {
+  createMediaDeleteJournal,
+  flushDeleteJournalOutbox,
+  resolveDeleteJournalPath,
+} = require('./src/media_journal');
 const { validateIdSecret } = require('./src/validators');
 const { version: APP_VERSION } = require('./package.json');
 
@@ -64,6 +68,11 @@ function startServer() {
   const mediaDeleteJournalPath = resolveDeleteJournalPath(
     process.env.MEDIA_DELETE_JOURNAL_PATH || './data/audit/media_delete_journal.jsonl'
   );
+  const rawMirrorJournalPath = process.env.MEDIA_DELETE_JOURNAL_MIRROR_PATH;
+  const mediaDeleteJournalMirrorPath =
+    typeof rawMirrorJournalPath === 'string' && rawMirrorJournalPath.trim()
+      ? resolveDeleteJournalPath(rawMirrorJournalPath)
+      : null;
   const enableImageUpload = String(process.env.ENABLE_IMAGE_UPLOAD || 'true').toLowerCase() !== 'false';
   const rawGcInterval = process.env.MEDIA_GC_INTERVAL_MS ?? '300000';
   const gcIntervalMs = Number(rawGcInterval);
@@ -75,25 +84,42 @@ function startServer() {
   const db = createBoardDb({ dbPath });
   const dbStatus = db.getStatus();
   const mediaStorage = createLocalStorageAdapter({ rootDir: assetsDir, envName: mediaEnv });
-  const mediaJournal = createMediaDeleteJournal({ journalPath: mediaDeleteJournalPath });
+  const mediaJournal = createMediaDeleteJournal({
+    journalPath: mediaDeleteJournalPath,
+    mediaEnv,
+    mirrorPath: mediaDeleteJournalMirrorPath,
+  });
   const imageQueue = createImageQueue();
 
-  // 2b. v1.2 ロールバック等から復帰した際の孤立削除済み投稿画像の整合補正と起動時 GC
+  // 2b. 削除ジャーナル初期化 ＋ v1.2 ロールバック等孤立補正 ＋ 未転記Outbox再送 ＋ 起動時 GC
   const startupNowIso = new Date().toISOString();
-  const reconcileResult = db.reconcileOrphanedDeletedPostMedia(startupNowIso);
+  try {
+    mediaJournal.ensureInitialized({ mediaEnv, nowIso: startupNowIso });
+  } catch (journalInitErr) {
+    console.error(
+      `[CRITICAL] [MEDIA_JOURNAL_FAIL] action=startup_init err=${journalInitErr?.message || 'unknown error'}`
+    );
+  }
+  const reconcileResult = db.reconcileOrphanedDeletedPostMedia(startupNowIso, {
+    journalAction: 'startup_reconcile',
+  });
   if (reconcileResult.reconciledPosts > 0 || reconcileResult.detachedMedia.length > 0) {
-    if (reconcileResult.detachedMedia.length > 0) {
-      mediaJournal.appendEntry({
-        action: 'startup_reconcile',
-        deletedAt: startupNowIso,
-        threadId: null,
-        postIds: [],
-        assets: reconcileResult.detachedMedia.map((m) => m.assetId),
-      });
-    }
     console.log(
       `[STARTUP] ロールバック復帰後の孤立画像参照を補正しました: posts=${reconcileResult.reconciledPosts} assets=${reconcileResult.detachedMedia.length}`
     );
+  }
+  const startupFlush = flushDeleteJournalOutbox({
+    db,
+    journal: mediaJournal,
+    nowIso: startupNowIso,
+    throwOnError: false,
+  });
+  if (startupFlush.failedCount > 0 || startupFlush.remainingPending > 0) {
+    console.error(
+      `[CRITICAL] [MEDIA_JOURNAL_FAIL] action=startup_flush flushed=${startupFlush.flushedCount} pendingOutbox=${startupFlush.remainingPending} err=${startupFlush.lastError || 'unknown error'}`
+    );
+  } else if (startupFlush.flushedCount > 0) {
+    console.log(`[STARTUP] 未転記削除ジャーナル Outbox を再送しました: flushed=${startupFlush.flushedCount}`);
   }
   try {
     const startupGc = runMediaGc({ db, storage: mediaStorage, nowIso: startupNowIso });
@@ -121,14 +147,36 @@ function startServer() {
     enableImageUpload,
   });
 
-  // 3b. 期限切れ・削除待ち画像の定期回収ワーカー (GC)
+  try {
+    server.refreshDiskUsageCache();
+  } catch (diskCacheErr) {
+    console.warn('[WARN] 起動時ストレージ容量キャッシュ更新エラー:', diskCacheErr?.message || 'unknown error');
+  }
+
+  // 3b. 未転記Outbox再送・期限切れ画像回収(GC)・容量キャッシュ定期更新ワーカー
   let gcTimer = null;
   if (gcIntervalMs > 0) {
     gcTimer = setInterval(() => {
+      const tickIso = new Date().toISOString();
       try {
-        runMediaGc({ db, storage: mediaStorage });
+        const res = flushDeleteJournalOutbox({ db, journal: mediaJournal, nowIso: tickIso, throwOnError: false });
+        if (res.failedCount > 0) {
+          console.error(
+            `[CRITICAL] [MEDIA_JOURNAL_FAIL] action=periodic_flush pendingOutbox=${res.remainingPending} err=${res.lastError || 'unknown'}`
+          );
+        }
+      } catch (flushErr) {
+        console.error(`[CRITICAL] [MEDIA_JOURNAL_FAIL] action=periodic_flush err=${flushErr?.message || 'unknown error'}`);
+      }
+      try {
+        runMediaGc({ db, storage: mediaStorage, nowIso: tickIso });
       } catch (gcErr) {
         console.warn('[WARN] 画像GC実行中にエラーが発生しました:', gcErr?.message || 'unknown error');
+      }
+      try {
+        server.refreshDiskUsageCache();
+      } catch (cacheErr) {
+        console.warn('[WARN] ストレージ容量キャッシュ更新エラー:', cacheErr?.message || 'unknown error');
       }
     }, gcIntervalMs);
     if (typeof gcTimer.unref === 'function') {

@@ -178,3 +178,32 @@ CREATE TABLE IF NOT EXISTS post_media (
 );
 
 CREATE INDEX IF NOT EXISTS idx_post_media_post ON post_media(post_id, display_order, slot, id);
+
+-- 12. DB外削除ジャーナル用 Transactional Outbox テーブル（v1.3 P1-1 / P1-3 追加）
+-- ・画像あり／なしを問わず全削除操作と同一TX内に記録し、外部JSONL書込失敗時も再起動・定期処理で再送可能にする
+-- ・投稿本文・ユーザー名・IP・秘密値は一切記録せず、非PIIの識別子と作成・削除日時のみ保持する
+CREATE TABLE IF NOT EXISTS delete_journal_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    action TEXT NOT NULL CHECK(action IN (
+        'admin_delete_post',
+        'admin_purge_thread',
+        'cli_delete',
+        'cli_purge_tree',
+        'cli_purge_thread',
+        'cli_reconcile',
+        'startup_reconcile'
+    )),
+    thread_id INTEGER,
+    thread_created_at TEXT,
+    post_ids_json TEXT NOT NULL CHECK(json_valid(post_ids_json)),
+    post_refs_json TEXT NOT NULL CHECK(json_valid(post_refs_json)),
+    assets_json TEXT NOT NULL CHECK(json_valid(assets_json)),
+    deleted_at TEXT NOT NULL,
+    flushed_at TEXT,
+    flush_attempts INTEGER NOT NULL DEFAULT 0 CHECK(flush_attempts >= 0),
+    last_error TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_delete_journal_outbox_pending
+    ON delete_journal_outbox(flushed_at, id);

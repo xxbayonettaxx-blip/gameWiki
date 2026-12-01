@@ -44,6 +44,7 @@ const {
   createImageQueue,
   runMediaGc,
 } = require('./media');
+const { flushDeleteJournalOutbox } = require('./media_journal');
 const {
   SESSION_TTL_SECONDS,
   MAX_SESSIONS_PER_USER,
@@ -484,6 +485,7 @@ function createApp(options = {}) {
   const imageQueue = customImageQueue || (mediaStorage ? createImageQueue() : null);
 
   let activeMediaReceives = 0;
+  let cachedExtraDiskBytes = 0;
   const mediaMetrics = {
     uploadSuccess: 0,
     uploadFailed: 0,
@@ -494,30 +496,45 @@ function createApp(options = {}) {
     journalWriteErrors: 0,
   };
 
-  function appendMediaDeleteJournalSafely({
-    action,
-    deletedAt,
-    threadId = null,
-    postIds = [],
-    detachedMedia = [],
-  }) {
-    if (!mediaJournal || !Array.isArray(detachedMedia) || detachedMedia.length === 0) {
-      return;
+  function refreshDiskUsageCache() {
+    if (!mediaStorage) {
+      cachedExtraDiskBytes = 0;
+      return 0;
     }
-    try {
-      mediaJournal.appendEntry({
-        action,
-        deletedAt,
-        threadId,
-        postIds,
-        assets: detachedMedia.map((m) => m.assetId),
-      });
-    } catch (journalErr) {
-      mediaMetrics.journalWriteErrors += 1;
+    const diskHealth = mediaStorage.measureDiskHealth();
+    const dbStats = db.getMediaStats();
+    cachedExtraDiskBytes = Math.max(
+      Number(diskHealth.tmpBytes || 0),
+      Math.max(0, Number(diskHealth.assetsDirBytes || 0) - Number(dbStats.storedBytes || 0))
+    );
+    return cachedExtraDiskBytes;
+  }
+
+  function flushDeleteJournalOutboxSafely({
+    action = 'unknown',
+    nowIso = new Date().toISOString(),
+  } = {}) {
+    if (!mediaJournal) {
+      return {
+        flushedCount: 0,
+        failedCount: 0,
+        remainingPending: db.countPendingDeleteJournalOutbox(),
+        lastError: null,
+      };
+    }
+    const res = flushDeleteJournalOutbox({
+      db,
+      journal: mediaJournal,
+      nowIso,
+      throwOnError: false,
+    });
+    if (res.failedCount > 0) {
+      mediaMetrics.journalWriteErrors += res.failedCount;
       console.error(
-        `[CRITICAL] [MEDIA_JOURNAL_FAIL] action=${action} err=${journalErr?.message || 'unknown'}`
+        `[CRITICAL] [MEDIA_JOURNAL_FAIL] action=${action} pendingOutbox=${res.remainingPending} err=${res.lastError || 'unknown'}`
       );
     }
+    return res;
   }
 
   function cleanupOrRequeueWrittenFiles({ assetId, keyPrefix, knownKeys, reason, nowIso }) {
@@ -1362,8 +1379,11 @@ function createApp(options = {}) {
           return;
         }
 
-        const diskHealth = mediaStorage.measureDiskHealth();
-        if (diskHealth.freeBytes !== null && diskHealth.freeBytes < effMediaConfig.minFreeDiskBytes) {
+        const freeSpace =
+          typeof mediaStorage.measureFreeDiskSpace === 'function'
+            ? mediaStorage.measureFreeDiskSpace()
+            : mediaStorage.measureDiskHealth();
+        if (freeSpace.freeBytes !== null && freeSpace.freeBytes < effMediaConfig.minFreeDiskBytes) {
           mediaMetrics.uploadRejected503 += 1;
           sendJson(
             res,
@@ -1385,11 +1405,7 @@ function createApp(options = {}) {
           now: nowDate,
         });
         const uploaderIpHash = hashUploaderIp({ ip: clientIp, secret: validIdSecret });
-        const dbStats = db.getMediaStats();
-        const extraDiskUsedBytes = Math.max(
-          diskHealth.tmpBytes,
-          Math.max(0, diskHealth.assetsDirBytes - dbStats.storedBytes)
-        );
+        const extraDiskUsedBytes = cachedExtraDiskBytes;
         const reservedSourceBytes =
           parsedContentLength !== null && parsedContentLength > 0
             ? Math.min(effMediaConfig.maxSourceBytes, parsedContentLength)
@@ -2013,20 +2029,17 @@ function createApp(options = {}) {
           sendJson(res, 404, { error: '指定された投稿が見つかりません。' });
           return;
         }
-        if (!result.alreadyDeleted && Array.isArray(result.detachedMedia) && result.detachedMedia.length > 0) {
-          appendMediaDeleteJournalSafely({
+        if (!result.alreadyDeleted || db.countPendingDeleteJournalOutbox() > 0) {
+          flushDeleteJournalOutboxSafely({
             action: 'admin_delete_post',
-            deletedAt: nowIso,
-            threadId: null,
-            postIds: [postId],
-            detachedMedia: result.detachedMedia,
+            nowIso,
           });
-          if (mediaStorage) {
-            try {
-              await runMediaGc({ db, storage: mediaStorage, nowIso });
-            } catch (gcErr) {
-              console.error(`[MEDIA] 管理削除後 GC エラー: ${gcErr.message}`);
-            }
+        }
+        if (!result.alreadyDeleted && Array.isArray(result.detachedMedia) && result.detachedMedia.length > 0 && mediaStorage) {
+          try {
+            await runMediaGc({ db, storage: mediaStorage, nowIso });
+          } catch (gcErr) {
+            console.error(`[MEDIA] 管理削除後 GC エラー: ${gcErr.message}`);
           }
         }
         sendJson(res, 200, { ok: true, postId, alreadyDeleted: result.alreadyDeleted });
@@ -2214,20 +2227,15 @@ function createApp(options = {}) {
           sendJson(res, 404, { error: '指定されたスレッドが見つかりません。' });
           return;
         }
-        if (Array.isArray(result.detachedMedia) && result.detachedMedia.length > 0) {
-          appendMediaDeleteJournalSafely({
-            action: 'admin_purge_thread',
-            deletedAt: nowIso,
-            threadId,
-            postIds: result.deletedPostIds || [],
-            detachedMedia: result.detachedMedia,
-          });
-          if (mediaStorage) {
-            try {
-              await runMediaGc({ db, storage: mediaStorage, nowIso });
-            } catch (gcErr) {
-              console.error(`[MEDIA] スレッド物理削除後 GC エラー: ${gcErr.message}`);
-            }
+        flushDeleteJournalOutboxSafely({
+          action: 'admin_purge_thread',
+          nowIso,
+        });
+        if (Array.isArray(result.detachedMedia) && result.detachedMedia.length > 0 && mediaStorage) {
+          try {
+            await runMediaGc({ db, storage: mediaStorage, nowIso });
+          } catch (gcErr) {
+            console.error(`[MEDIA] スレッド物理削除後 GC エラー: ${gcErr.message}`);
           }
         }
         sendJson(res, 200, {
@@ -2429,10 +2437,16 @@ function createApp(options = {}) {
 
   server.getMediaMetrics = () => ({
     ...mediaMetrics,
+    pendingDeleteJournalOutbox: db.countPendingDeleteJournalOutbox(),
+    cachedExtraDiskBytes,
     activeMediaReceives,
     imageUploadEnabled,
     imageQueue: imageQueue ? imageQueue.getStats() : null,
   });
+
+  server.refreshDiskUsageCache = refreshDiskUsageCache;
+  server.flushDeleteJournalOutbox = (nowIso = nowFn().toISOString()) =>
+    flushDeleteJournalOutboxSafely({ action: 'scheduled_or_manual', nowIso });
 
   return server;
 }

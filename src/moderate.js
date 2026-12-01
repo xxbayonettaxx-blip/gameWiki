@@ -38,7 +38,11 @@ const {
 const { createScryptQueue } = require('./auth');
 const { resolveAssetsDir, createLocalStorageAdapter } = require('./storage');
 const { runMediaGc } = require('./media');
-const { createMediaDeleteJournal, resolveDeleteJournalPath } = require('./media_journal');
+const {
+  createMediaDeleteJournal,
+  flushDeleteJournalOutbox,
+  resolveDeleteJournalPath,
+} = require('./media_journal');
 
 function resolveCliMediaContext(dbPath) {
   const isMemory = dbPath === ':memory:';
@@ -50,41 +54,46 @@ function resolveCliMediaContext(dbPath) {
   const journalPath = resolveDeleteJournalPath(
     process.env.MEDIA_DELETE_JOURNAL_PATH || path.join(baseDir, 'audit', 'media_delete_journal.jsonl')
   );
+  const rawMirror = process.env.MEDIA_DELETE_JOURNAL_MIRROR_PATH;
+  const mirrorPath =
+    typeof rawMirror === 'string' && rawMirror.trim()
+      ? resolveDeleteJournalPath(rawMirror)
+      : null;
   const mediaEnv = (process.env.MEDIA_ENV || 'dev').trim();
   return {
+    mediaEnv,
     storage: createLocalStorageAdapter({ rootDir: assetsDir, envName: mediaEnv }),
-    journal: createMediaDeleteJournal({ journalPath }),
+    journal: createMediaDeleteJournal({ journalPath, mediaEnv, mirrorPath }),
   };
 }
 
-function finalizeCliDetachedMedia({
+function finalizeCliDeleteAuditAndGc({
   db,
   dbPath,
-  action,
-  threadId = null,
-  postIds = [],
   detachedMedia = [],
   nowIso,
 }) {
-  if (!Array.isArray(detachedMedia) || detachedMedia.length === 0) {
-    return null;
-  }
   const ctx = resolveCliMediaContext(dbPath);
   if (!ctx) {
     return null;
   }
-  ctx.journal.appendEntry({
-    action,
-    deletedAt: nowIso,
-    threadId,
-    postIds,
-    assets: detachedMedia.map((m) => m.assetId),
+  const flushRes = flushDeleteJournalOutbox({
+    db,
+    journal: ctx.journal,
+    nowIso,
+    throwOnError: true,
   });
-  const gcResult = runMediaGc({ db, storage: ctx.storage, nowIso });
-  console.log(
-    `[MODERATE] 添付画像後処理: detached=${detachedMedia.length} deleted=${gcResult.deletedCount} deferredByLock=${gcResult.deferredByBackupLock}`
-  );
-  return gcResult;
+  if (Array.isArray(detachedMedia) && detachedMedia.length > 0) {
+    const gcResult = runMediaGc({ db, storage: ctx.storage, nowIso });
+    console.log(
+      `[MODERATE] 添付画像後処理: detached=${detachedMedia.length} deleted=${gcResult.deletedCount} deferredByLock=${gcResult.deferredByBackupLock} journalFlushed=${flushRes.flushedCount}`
+    );
+    return gcResult;
+  }
+  if (flushRes.flushedCount > 0) {
+    console.log(`[MODERATE] 削除ジャーナル転記: journalFlushed=${flushRes.flushedCount}`);
+  }
+  return null;
 }
 
 function parseNonNegativeInt(rawValue, label = '表示順') {
@@ -501,12 +510,9 @@ async function main() {
       );
       console.log(`削除された投稿ID (末端順): ${result.deletedIds.map((id) => `#${id}`).join(', ')}`);
       console.log(`対象スレッド: ${result.thread.title} (ID: ${result.thread.id})`);
-      finalizeCliDetachedMedia({
+      finalizeCliDeleteAuditAndGc({
         db,
         dbPath,
-        action: 'cli_purge_tree',
-        threadId: result.thread?.id ?? null,
-        postIds: result.deletedIds,
         detachedMedia: result.detachedMedia,
         nowIso,
       });
@@ -556,12 +562,9 @@ async function main() {
       console.log(
         `[MODERATE] [SUCCESS] スレッド #${threadId}「${result.deletedThread.title}」および配下の投稿 ${result.deletedPostsCount} 件を物理削除しました。`
       );
-      finalizeCliDetachedMedia({
+      finalizeCliDeleteAuditAndGc({
         db,
         dbPath,
-        action: 'cli_purge_thread',
-        threadId,
-        postIds: result.deletedPostIds,
         detachedMedia: result.detachedMedia,
         nowIso,
       });
@@ -575,9 +578,15 @@ async function main() {
         throw new Error('インメモリDBでは ASSETS_DIR を明示指定しない限り media-gc を実行できません。');
       }
       const nowIso = new Date().toISOString();
+      const flushRes = flushDeleteJournalOutbox({
+        db,
+        journal: ctx.journal,
+        nowIso,
+        throwOnError: true,
+      });
       const gcResult = runMediaGc({ db, storage: ctx.storage, nowIso });
       console.log(
-        `[MODERATE] [SUCCESS] メディアGC完了: expired=${gcResult.expiredCount} processed=${gcResult.processed} deleted=${gcResult.deletedCount} failed=${gcResult.failedCount} deferredByLock=${gcResult.deferredByBackupLock}`
+        `[MODERATE] [SUCCESS] メディアGC完了: expired=${gcResult.expiredCount} processed=${gcResult.processed} deleted=${gcResult.deletedCount} failed=${gcResult.failedCount} deferredByLock=${gcResult.deferredByBackupLock} journalFlushed=${flushRes.flushedCount}`
       );
       return;
     }
@@ -589,19 +598,16 @@ async function main() {
         throw new Error('インメモリDBでは ASSETS_DIR を明示指定しない限り reconcile-media を実行できません。');
       }
       const nowIso = new Date().toISOString();
-      const rec = db.reconcileOrphanedDeletedPostMedia(nowIso);
-      if (rec.detachedMedia.length > 0) {
-        ctx.journal.appendEntry({
-          action: 'cli_reconcile',
-          deletedAt: nowIso,
-          threadId: null,
-          postIds: [],
-          assets: rec.detachedMedia.map((m) => m.assetId),
-        });
-      }
+      const rec = db.reconcileOrphanedDeletedPostMedia(nowIso, { journalAction: 'cli_reconcile' });
+      const flushRes = flushDeleteJournalOutbox({
+        db,
+        journal: ctx.journal,
+        nowIso,
+        throwOnError: true,
+      });
       const gcResult = runMediaGc({ db, storage: ctx.storage, nowIso });
       console.log(
-        `[MODERATE] [SUCCESS] ロールバック復帰メディア整合完了: reconciledPosts=${rec.reconciledPosts} detached=${rec.detachedMedia.length} expired=${gcResult.expiredCount} deleted=${gcResult.deletedCount} failed=${gcResult.failedCount} deferredByLock=${gcResult.deferredByBackupLock}`
+        `[MODERATE] [SUCCESS] ロールバック復帰メディア整合完了: reconciledPosts=${rec.reconciledPosts} detached=${rec.detachedMedia.length} expired=${gcResult.expiredCount} deleted=${gcResult.deletedCount} failed=${gcResult.failedCount} deferredByLock=${gcResult.deferredByBackupLock} journalFlushed=${flushRes.flushedCount}`
       );
       return;
     }
@@ -768,16 +774,20 @@ async function main() {
         return;
       }
       if (res.alreadyDeleted) {
+        // 既に論理削除済みでも未転記 Outbox が残っていればこの機会にフラッシュを試みる
+        finalizeCliDeleteAuditAndGc({
+          db,
+          dbPath,
+          detachedMedia: [],
+          nowIso,
+        });
         console.log(`[MODERATE] 投稿 #${postId} は既に論理削除済みです。`);
         return;
       }
       console.log(`[MODERATE] 投稿 #${postId} を論理削除（非表示マスク化）しました。子返信は維持されます。`);
-      finalizeCliDetachedMedia({
+      finalizeCliDeleteAuditAndGc({
         db,
         dbPath,
-        action: 'cli_delete',
-        threadId: null,
-        postIds: [postId],
         detachedMedia: res.detachedMedia,
         nowIso,
       });

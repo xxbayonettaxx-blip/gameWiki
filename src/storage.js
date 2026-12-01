@@ -481,7 +481,7 @@ function createLocalStorageAdapter(options = {}) {
     };
   }
 
-  function measureDiskHealth() {
+  function measureFreeDiskSpace() {
     let freeBytes = null;
     let totalDiskBytes = null;
     if (typeof fs.statfsSync === 'function') {
@@ -489,7 +489,16 @@ function createLocalStorageAdapter(options = {}) {
       freeBytes = Number(stats.bavail) * Number(stats.bsize);
       totalDiskBytes = Number(stats.blocks) * Number(stats.bsize);
     }
+    return {
+      rootDir: resolvedRootDir,
+      envName,
+      freeBytes,
+      totalDiskBytes,
+    };
+  }
 
+  function measureDiskHealth() {
+    const space = measureFreeDiskSpace();
     let assetsDirBytes = 0;
     let tmpBytes = 0;
     let fileCount = 0;
@@ -521,10 +530,10 @@ function createLocalStorageAdapter(options = {}) {
     walkDir(resolvedRootDir);
 
     return {
-      rootDir: resolvedRootDir,
-      envName,
-      freeBytes,
-      totalDiskBytes,
+      rootDir: space.rootDir,
+      envName: space.envName,
+      freeBytes: space.freeBytes,
+      totalDiskBytes: space.totalDiskBytes,
       assetsDirBytes,
       tmpBytes,
       fileCount,
@@ -545,6 +554,7 @@ function createLocalStorageAdapter(options = {}) {
     acquireBackupLock,
     releaseBackupLock,
     deleteAssetFiles,
+    measureFreeDiskSpace,
     measureDiskHealth,
   };
 }

@@ -75,6 +75,35 @@ function addSecondsUtcIso(baseIso, offsetSeconds) {
   return new Date(ms).toISOString();
 }
 
+const ALLOWED_OUTBOX_ACTIONS = new Set([
+  'admin_delete_post',
+  'admin_purge_thread',
+  'cli_delete',
+  'cli_purge_tree',
+  'cli_purge_thread',
+  'cli_reconcile',
+  'startup_reconcile',
+]);
+
+function matchesCreatedAt(dbCreatedAt, expectedCreatedAt, deletedAt) {
+  if (expectedCreatedAt !== null && expectedCreatedAt !== undefined && String(expectedCreatedAt).trim() !== '') {
+    const cleanDb = String(dbCreatedAt || '').trim();
+    const cleanExp = String(expectedCreatedAt).trim();
+    if (cleanDb === cleanExp) {
+      return true;
+    }
+    const dbMs = Date.parse(cleanDb);
+    const expMs = Date.parse(cleanExp);
+    return Number.isFinite(dbMs) && Number.isFinite(expMs) && Math.abs(dbMs - expMs) < 1000;
+  }
+  const dbMs = Date.parse(String(dbCreatedAt || ''));
+  const delMs = Date.parse(String(deletedAt || ''));
+  if (!Number.isFinite(dbMs) || !Number.isFinite(delMs)) {
+    return false;
+  }
+  return dbMs <= delMs + 1000;
+}
+
 // ---------------------------------------------------------------------
 // 1. 本番・ローカル通常起動用のDBパス解決ヘルパー
 // systemd 等どこから起動してもプロジェクトルート基準の同一ファイルを指すようにする。
@@ -258,6 +287,41 @@ function createBoardDb(options = {}) {
       }
     }
 
+    // 同一 user_version=5 の既存ローカル開発DB等にも delete_journal_outbox を冪等保証
+    const outboxTableExists = sqlite
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'delete_journal_outbox'")
+      .get();
+    if (!outboxTableExists) {
+      sqlite.exec(`
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS delete_journal_outbox (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          action TEXT NOT NULL CHECK(action IN (
+            'admin_delete_post',
+            'admin_purge_thread',
+            'cli_delete',
+            'cli_purge_tree',
+            'cli_purge_thread',
+            'cli_reconcile',
+            'startup_reconcile'
+          )),
+          thread_id INTEGER,
+          thread_created_at TEXT,
+          post_ids_json TEXT NOT NULL CHECK(json_valid(post_ids_json)),
+          post_refs_json TEXT NOT NULL CHECK(json_valid(post_refs_json)),
+          assets_json TEXT NOT NULL CHECK(json_valid(assets_json)),
+          deleted_at TEXT NOT NULL,
+          flushed_at TEXT,
+          flush_attempts INTEGER NOT NULL DEFAULT 0 CHECK(flush_attempts >= 0),
+          last_error TEXT,
+          created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_delete_journal_outbox_pending
+          ON delete_journal_outbox(flushed_at, id);
+        COMMIT;
+      `);
+    }
+
     // -----------------------------------------------------------------
     // 3. プリペアドステートメントの定義（パラメータ束縛によりSQLインジェクションを防止）
     // -----------------------------------------------------------------
@@ -349,8 +413,20 @@ function createBoardDb(options = {}) {
       `),
 
       getPostDeleteState: sqlite.prepare(`
-        SELECT id, is_deleted, is_pinned
+        SELECT id, thread_id, is_deleted, is_pinned, created_at
         FROM posts
+        WHERE id = ?
+      `),
+
+      getPostRefById: sqlite.prepare(`
+        SELECT id, thread_id, is_deleted, is_pinned, created_at
+        FROM posts
+        WHERE id = ?
+      `),
+
+      getThreadRefById: sqlite.prepare(`
+        SELECT id, created_at
+        FROM threads
         WHERE id = ?
       `),
 
@@ -880,10 +956,55 @@ function createBoardDb(options = {}) {
       `),
 
       listOrphanedDeletedPostMedia: sqlite.prepare(`
-        SELECT DISTINCT pm.post_id
+        SELECT DISTINCT p.id AS post_id, p.thread_id, p.created_at
         FROM post_media pm
         JOIN posts p ON p.id = pm.post_id
         WHERE p.is_deleted = 1
+        ORDER BY p.id ASC
+      `),
+
+      insertDeleteJournalOutbox: sqlite.prepare(`
+        INSERT INTO delete_journal_outbox (
+          action, thread_id, thread_created_at, post_ids_json, post_refs_json, assets_json, deleted_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `),
+
+      listPendingDeleteJournalOutbox: sqlite.prepare(`
+        SELECT
+          id,
+          action,
+          thread_id,
+          thread_created_at,
+          post_ids_json,
+          post_refs_json,
+          assets_json,
+          deleted_at,
+          flush_attempts,
+          last_error,
+          created_at
+        FROM delete_journal_outbox
+        WHERE flushed_at IS NULL
+        ORDER BY id ASC
+        LIMIT ?
+      `),
+
+      countPendingDeleteJournalOutbox: sqlite.prepare(`
+        SELECT COUNT(*) AS cnt
+        FROM delete_journal_outbox
+        WHERE flushed_at IS NULL
+      `),
+
+      markDeleteJournalOutboxFlushed: sqlite.prepare(`
+        UPDATE delete_journal_outbox
+        SET flushed_at = ?, last_error = NULL
+        WHERE id = ? AND flushed_at IS NULL
+      `),
+
+      recordDeleteJournalOutboxFailure: sqlite.prepare(`
+        UPDATE delete_journal_outbox
+        SET flush_attempts = flush_attempts + 1,
+            last_error = ?
+        WHERE id = ? AND flushed_at IS NULL
       `),
 
       expireStaleMediaAssets: sqlite.prepare(`
@@ -1127,6 +1248,80 @@ function createBoardDb(options = {}) {
         stmts.markAttachedMediaDeleting.run(reason, utcNowIso, utcNowIso, entry.assetId);
       }
       return Array.from(detachedMap.values());
+    }
+
+    function enqueueDeleteJournalOutboxInTx({
+      action,
+      threadId = null,
+      threadCreatedAt = null,
+      postRefs = [],
+      assets = [],
+      deletedAt = new Date().toISOString(),
+    }) {
+      if (!ALLOWED_OUTBOX_ACTIONS.has(action)) {
+        throw new Error(`許可されていない Outbox action です: ${String(action)}`);
+      }
+      const cleanThreadId =
+        threadId !== null && threadId !== undefined
+          ? parsePositiveInt(threadId, 'スレッドID')
+          : null;
+      const cleanThreadCreatedAt =
+        threadCreatedAt !== null && threadCreatedAt !== undefined && String(threadCreatedAt).trim() !== ''
+          ? String(threadCreatedAt).trim()
+          : null;
+
+      const refMap = new Map();
+      for (const ref of postRefs || []) {
+        if (!ref || !Number.isSafeInteger(Number(ref.id)) || Number(ref.id) <= 0) {
+          continue;
+        }
+        const pid = Number(ref.id);
+        const tid =
+          ref.thread_id !== null && ref.thread_id !== undefined && Number.isSafeInteger(Number(ref.thread_id))
+            ? Number(ref.thread_id)
+            : cleanThreadId;
+        const createdAt =
+          ref.created_at !== null && ref.created_at !== undefined && String(ref.created_at).trim() !== ''
+            ? String(ref.created_at).trim()
+            : null;
+        if (!refMap.has(pid)) {
+          refMap.set(pid, { id: pid, thread_id: tid, created_at: createdAt });
+        }
+      }
+      const cleanRefs = Array.from(refMap.values()).sort((a, b) => a.id - b.id);
+      const postIds = cleanRefs.map((r) => r.id);
+      const cleanAssets = Array.from(new Set((assets || []).map((aid) => validateMediaAssetId(aid))));
+      const utcDeletedAt = normalizeUtcIso(deletedAt);
+
+      const info = stmts.insertDeleteJournalOutbox.run(
+        action,
+        cleanThreadId,
+        cleanThreadCreatedAt,
+        JSON.stringify(postIds),
+        JSON.stringify(cleanRefs),
+        JSON.stringify(cleanAssets),
+        utcDeletedAt
+      );
+      return Number(info.lastInsertRowid);
+    }
+
+    function forceDetachAndMarkMediaDeletingInTx(assetId, reason, utcNowIso) {
+      const cleanAssetId = validateMediaAssetId(assetId);
+      const reasonCode = String(reason || 'JOURNAL_REPLAY').slice(0, 64);
+      const existing = stmts.getMediaAssetById.get(cleanAssetId);
+      const detachedInfo = stmts.deletePostMediaByAssetId.run(cleanAssetId);
+      const markedInfo = stmts.markAnyNonDeletedMediaDeleting.run(
+        reasonCode,
+        utcNowIso,
+        utcNowIso,
+        cleanAssetId
+      );
+      return {
+        assetId: cleanAssetId,
+        existed: Boolean(existing),
+        detachedPostLinks: Number(detachedInfo.changes ?? 0),
+        markedDeleting: Number(markedInfo.changes ?? 0) > 0,
+      };
     }
 
     function isUniqueConstraintError(err) {
@@ -1677,30 +1872,54 @@ function createBoardDb(options = {}) {
         });
       },
 
-      // 管理者による論理削除（行と返信ツリー構造を残し、本文・名前を非表示化、ピン留め解除＋添付画像配信即時停止）
-      softDeletePost(postId, { adminAuth = null, audit = null, nowIso = new Date().toISOString() } = {}) {
+      // 管理者による論理削除（行と返信ツリー構造を残し、本文・名前を非表示化、ピン留め解除＋添付画像配信即時停止＋Outbox記録）
+      softDeletePost(
+        postId,
+        {
+          adminAuth = null,
+          audit = null,
+          nowIso = new Date().toISOString(),
+          journalAction = null,
+        } = {}
+      ) {
         const utcNowIso = normalizeUtcIso(nowIso);
         return runInTransaction(() => {
           const actor = resolveAuditActorInTx(adminAuth, audit);
           const existing = stmts.getPostDeleteState.get(postId);
           if (!existing) {
-            return { found: false, alreadyDeleted: false, detachedMedia: [] };
+            return { found: false, alreadyDeleted: false, detachedMedia: [], outboxId: null };
           }
           if (existing.is_deleted === 1) {
-            return { found: true, alreadyDeleted: true, detachedMedia: [] };
+            return { found: true, alreadyDeleted: true, detachedMedia: [], outboxId: null };
           }
           stmts.markPostDeleted.run(postId);
           const detachedMedia = detachMediaForPostsInTx([postId], 'POST_SOFT_DELETED', utcNowIso);
+          const outboxAction =
+            journalAction || (actor?.actorType === 'admin_web' ? 'admin_delete_post' : 'cli_delete');
+          const outboxId = enqueueDeleteJournalOutboxInTx({
+            action: outboxAction,
+            threadId: Number(existing.thread_id),
+            postRefs: [
+              {
+                id: Number(existing.id),
+                thread_id: Number(existing.thread_id),
+                created_at: existing.created_at,
+              },
+            ],
+            assets: detachedMedia.map((m) => m.assetId),
+            deletedAt: utcNowIso,
+          });
           recordAuditInTx(actor, {
             action: 'post_soft_delete',
             targetType: 'post',
             targetId: String(postId),
             detail: {
               previousPinned: Boolean(existing.is_pinned),
+              outboxId,
               ...(detachedMedia.length > 0 ? { detachedMediaCount: detachedMedia.length } : {}),
             },
           });
-          return { found: true, alreadyDeleted: false, detachedMedia };
+          return { found: true, alreadyDeleted: false, detachedMedia, outboxId };
         });
       },
 
@@ -2121,13 +2340,21 @@ function createBoardDb(options = {}) {
         };
       },
 
-      purgePostTree(postId, { adminAuth = null, audit = null, nowIso = new Date().toISOString() } = {}) {
+      purgePostTree(
+        postId,
+        {
+          adminAuth = null,
+          audit = null,
+          nowIso = new Date().toISOString(),
+          journalAction = null,
+        } = {}
+      ) {
         const utcNowIso = normalizeUtcIso(nowIso);
         return runInTransaction(() => {
           const actor = resolveAuditActorInTx(adminAuth, audit);
           const rootPost = toPlain(stmts.getPostWithThreadAndCategory.get(postId));
           if (!rootPost) {
-            return { found: false, deletedCount: 0, deletedIds: [], detachedMedia: [] };
+            return { found: false, deletedCount: 0, deletedIds: [], detachedMedia: [], outboxId: null };
           }
           const descendants = stmts.getPostDescendantsInLeafOrder.all(postId).map(toPlain);
           const deletedIds = descendants.map((p) => p.id);
@@ -2136,6 +2363,17 @@ function createBoardDb(options = {}) {
           for (const p of descendants) {
             stmts.deletePostById.run(p.id);
           }
+          const outboxId = enqueueDeleteJournalOutboxInTx({
+            action: journalAction || 'cli_purge_tree',
+            threadId: Number(rootPost.thread_id),
+            postRefs: descendants.map((p) => ({
+              id: Number(p.id),
+              thread_id: Number(p.thread_id),
+              created_at: p.created_at,
+            })),
+            assets: detachedMedia.map((m) => m.assetId),
+            deletedAt: utcNowIso,
+          });
           recordAuditInTx(actor, {
             action: 'post_purge_tree',
             targetType: 'post',
@@ -2143,6 +2381,7 @@ function createBoardDb(options = {}) {
             detail: {
               threadId: rootPost.thread_id,
               deletedCount: deletedIds.length,
+              outboxId,
               ...(detachedMedia.length > 0 ? { detachedMediaCount: detachedMedia.length } : {}),
             },
           });
@@ -2154,6 +2393,7 @@ function createBoardDb(options = {}) {
             deletedCount: deletedIds.length,
             deletedIds,
             detachedMedia,
+            outboxId,
             isSubtree: rootPost.parent_id !== null,
           };
         });
@@ -2182,13 +2422,14 @@ function createBoardDb(options = {}) {
           adminAuth = null,
           audit = null,
           nowIso = new Date().toISOString(),
+          journalAction = null,
         } = options;
         const utcNowIso = normalizeUtcIso(nowIso);
         return runInTransaction(() => {
           const actor = resolveAuditActorInTx(adminAuth, audit);
           const thread = toPlain(stmts.getThreadWithCategory.get(threadId));
           if (!thread) {
-            return { found: false, deletedPostsCount: 0, deletedPostIds: [], detachedMedia: [] };
+            return { found: false, deletedPostsCount: 0, deletedPostIds: [], detachedMedia: [], outboxId: null };
           }
           const posts = stmts.getThreadPostsInLeafOrder.all(threadId, threadId).map(toPlain);
 
@@ -2220,6 +2461,20 @@ function createBoardDb(options = {}) {
             stmts.deletePostById.run(p.id);
           }
           stmts.deleteThreadById.run(threadId);
+          const outboxAction =
+            journalAction || (actor?.actorType === 'admin_web' ? 'admin_purge_thread' : 'cli_purge_thread');
+          const outboxId = enqueueDeleteJournalOutboxInTx({
+            action: outboxAction,
+            threadId: Number(thread.id),
+            threadCreatedAt: thread.created_at,
+            postRefs: posts.map((p) => ({
+              id: Number(p.id),
+              thread_id: Number(p.thread_id),
+              created_at: p.created_at,
+            })),
+            assets: detachedMedia.map((m) => m.assetId),
+            deletedAt: utcNowIso,
+          });
           recordAuditInTx(actor, {
             action: 'thread_purge',
             targetType: 'thread',
@@ -2228,6 +2483,7 @@ function createBoardDb(options = {}) {
               categoryId: thread.category_id,
               title: thread.title,
               deletedPostsCount: deletedPostIds.length,
+              outboxId,
               ...(detachedMedia.length > 0 ? { detachedMediaCount: detachedMedia.length } : {}),
             },
           });
@@ -2238,6 +2494,7 @@ function createBoardDb(options = {}) {
             deletedPostsCount: deletedPostIds.length,
             deletedPostIds,
             detachedMedia,
+            outboxId,
           };
         });
       },
@@ -3024,7 +3281,10 @@ function createBoardDb(options = {}) {
         };
       },
 
-      reconcileOrphanedDeletedPostMedia(nowIso = new Date().toISOString()) {
+      reconcileOrphanedDeletedPostMedia(
+        nowIso = new Date().toISOString(),
+        { journalAction = 'startup_reconcile' } = {}
+      ) {
         const utcNowIso = normalizeUtcIso(nowIso);
         return runInTransaction(() => {
           const rows = stmts.listOrphanedDeletedPostMedia.all();
@@ -3034,9 +3294,23 @@ function createBoardDb(options = {}) {
             'RECONCILED_AFTER_ROLLBACK',
             utcNowIso
           );
+          let outboxId = null;
+          if (rows.length > 0 || detachedMedia.length > 0) {
+            outboxId = enqueueDeleteJournalOutboxInTx({
+              action: journalAction,
+              postRefs: rows.map((r) => ({
+                id: Number(r.post_id),
+                thread_id: Number(r.thread_id),
+                created_at: r.created_at,
+              })),
+              assets: detachedMedia.map((m) => m.assetId),
+              deletedAt: utcNowIso,
+            });
+          }
           return {
             reconciledPosts: postIds.length,
             detachedMedia,
+            outboxId,
           };
         });
       },
@@ -3048,23 +3322,216 @@ function createBoardDb(options = {}) {
         reason = 'JOURNAL_REPLAY',
         nowIso = new Date().toISOString()
       ) {
-        const cleanAssetId = validateMediaAssetId(assetId);
         const utcNowIso = normalizeUtcIso(nowIso);
-        const reasonCode = String(reason || 'JOURNAL_REPLAY').slice(0, 64);
+        return runInTransaction(() => forceDetachAndMarkMediaDeletingInTx(assetId, reason, utcNowIso));
+      },
+
+      listPendingDeleteJournalOutbox(limit = 200) {
+        const safeLimit = Math.max(1, Math.min(1000, Number(limit) || 200));
+        return stmts.listPendingDeleteJournalOutbox.all(safeLimit).map((row) => ({
+          id: Number(row.id),
+          action: String(row.action),
+          threadId: row.thread_id === null || row.thread_id === undefined ? null : Number(row.thread_id),
+          threadCreatedAt: row.thread_created_at ? String(row.thread_created_at) : null,
+          postIds: JSON.parse(row.post_ids_json),
+          postRefs: JSON.parse(row.post_refs_json),
+          assets: JSON.parse(row.assets_json),
+          deletedAt: String(row.deleted_at),
+          flushAttempts: Number(row.flush_attempts || 0),
+          lastError: row.last_error ? String(row.last_error) : null,
+          createdAt: String(row.created_at),
+        }));
+      },
+
+      countPendingDeleteJournalOutbox() {
+        return Number(stmts.countPendingDeleteJournalOutbox.get()?.cnt ?? 0);
+      },
+
+      markDeleteJournalOutboxFlushed(outboxId, flushedAtIso = new Date().toISOString()) {
+        const cleanId = parsePositiveInt(outboxId, 'Outbox ID');
+        const utcIso = normalizeUtcIso(flushedAtIso);
+        const info = stmts.markDeleteJournalOutboxFlushed.run(utcIso, cleanId);
+        return Number(info.changes ?? 0) === 1;
+      },
+
+      recordDeleteJournalOutboxFailure(outboxId, errorMessage = 'JOURNAL_WRITE_FAILED') {
+        const cleanId = parsePositiveInt(outboxId, 'Outbox ID');
+        const cleanErr = String(errorMessage || 'JOURNAL_WRITE_FAILED').slice(0, 200);
+        const info = stmts.recordDeleteJournalOutboxFailure.run(cleanErr, cleanId);
+        return Number(info.changes ?? 0) === 1;
+      },
+
+      replayDeleteJournalEntry(entry, nowIso = new Date().toISOString()) {
+        const utcNowIso = normalizeUtcIso(nowIso);
+        const action = String(entry?.action || '').trim();
+        if (!ALLOWED_OUTBOX_ACTIONS.has(action)) {
+          throw new Error(`リストア対象外または不正な削除ジャーナル action です: ${action}`);
+        }
+        const deletedAt = entry?.deleted_at || entry?.deletedAt;
+        const threadId =
+          entry?.thread_id !== undefined ? entry.thread_id : (entry?.threadId ?? null);
+        const threadCreatedAt =
+          entry?.thread_created_at !== undefined
+            ? entry.thread_created_at
+            : (entry?.threadCreatedAt ?? null);
+        const rawRefs =
+          Array.isArray(entry?.post_refs) && entry.post_refs.length > 0
+            ? entry.post_refs
+            : Array.isArray(entry?.postRefs) && entry.postRefs.length > 0
+              ? entry.postRefs
+              : null;
+        const rawPostIds = Array.isArray(entry?.post_ids)
+          ? entry.post_ids
+          : Array.isArray(entry?.postIds)
+            ? entry.postIds
+            : [];
+        const refs = rawRefs
+          ? rawRefs.map((r) => ({
+              id: parsePositiveInt(r.id, '投稿ID'),
+              thread_id:
+                r.thread_id !== null && r.thread_id !== undefined
+                  ? parsePositiveInt(r.thread_id, 'スレッドID')
+                  : threadId,
+              created_at: r.created_at ? String(r.created_at) : null,
+            }))
+          : rawPostIds.map((pid) => ({
+              id: parsePositiveInt(pid, '投稿ID'),
+              thread_id: threadId !== null && threadId !== undefined ? Number(threadId) : null,
+              created_at: null,
+            }));
+        const assets = Array.isArray(entry?.assets)
+          ? entry.assets.map((aid) => validateMediaAssetId(aid))
+          : [];
+
         return runInTransaction(() => {
-          const existing = stmts.getMediaAssetById.get(cleanAssetId);
-          const detachedInfo = stmts.deletePostMediaByAssetId.run(cleanAssetId);
-          const markedInfo = stmts.markAnyNonDeletedMediaDeleting.run(
-            reasonCode,
-            utcNowIso,
-            utcNowIso,
-            cleanAssetId
-          );
+          let softDeletedPosts = 0;
+          let purgedPosts = 0;
+          let purgedThreads = 0;
+          let detachedMediaCount = 0;
+
+          if (
+            action === 'admin_delete_post' ||
+            action === 'cli_delete' ||
+            action === 'startup_reconcile' ||
+            action === 'cli_reconcile'
+          ) {
+            for (const ref of refs) {
+              const row = stmts.getPostRefById.get(ref.id);
+              if (row) {
+                if (ref.thread_id && Number(row.thread_id) !== Number(ref.thread_id)) {
+                  throw new Error(
+                    `リプレイ対象投稿 #${ref.id} のスレッドIDが一致しないため安全のため中断しました。`
+                  );
+                }
+                if (!matchesCreatedAt(row.created_at, ref.created_at, deletedAt)) {
+                  throw new Error(
+                    `リプレイ対象投稿 #${ref.id} の作成日時が一致しないため安全のため中断しました。`
+                  );
+                }
+                if (Number(row.is_deleted) !== 1 || Number(row.is_pinned) !== 0) {
+                  stmts.markPostDeleted.run(ref.id);
+                  softDeletedPosts += 1;
+                }
+                detachedMediaCount += detachMediaForPostsInTx(
+                  [ref.id],
+                  'RESTORE_JOURNAL_REPLAY',
+                  utcNowIso
+                ).length;
+              }
+            }
+          } else if (action === 'cli_purge_tree') {
+            const refMap = new Map(refs.map((r) => [r.id, r]));
+            const deleteMap = new Map();
+            for (const ref of refs) {
+              const row = stmts.getPostRefById.get(ref.id);
+              if (!row) {
+                continue;
+              }
+              if (ref.thread_id && Number(row.thread_id) !== Number(ref.thread_id)) {
+                throw new Error(
+                  `リプレイ物理削除投稿 #${ref.id} のスレッドIDが一致しないため安全のため中断しました。`
+                );
+              }
+              if (!matchesCreatedAt(row.created_at, ref.created_at, deletedAt)) {
+                throw new Error(
+                  `リプレイ物理削除投稿 #${ref.id} の作成日時が一致しないため安全のため中断しました。`
+                );
+              }
+              const descendants = stmts.getPostDescendantsInLeafOrder.all(ref.id);
+              for (const d of descendants) {
+                const did = Number(d.id);
+                const expRef = refMap.get(did);
+                if (expRef && !matchesCreatedAt(d.created_at, expRef.created_at, deletedAt)) {
+                  throw new Error(
+                    `リプレイ子孫投稿 #${did} の作成日時が一致しないため安全のため中断しました。`
+                  );
+                }
+                const prevDepth = deleteMap.get(did);
+                if (prevDepth === undefined || Number(d.depth) > prevDepth) {
+                  deleteMap.set(did, Number(d.depth));
+                }
+              }
+            }
+            const leafSortedIds = Array.from(deleteMap.entries())
+              .sort((a, b) => b[1] - a[1] || b[0] - a[0])
+              .map(([did]) => did);
+            for (const did of leafSortedIds) {
+              detachedMediaCount += detachMediaForPostsInTx(
+                [did],
+                'RESTORE_JOURNAL_REPLAY',
+                utcNowIso
+              ).length;
+              purgedPosts += Number(stmts.deletePostById.run(did).changes ?? 0);
+            }
+          } else if (action === 'admin_purge_thread' || action === 'cli_purge_thread') {
+            if (threadId !== null && threadId !== undefined) {
+              const cleanThreadId = parsePositiveInt(threadId, 'スレッドID');
+              const tRow = stmts.getThreadRefById.get(cleanThreadId);
+              if (tRow) {
+                if (!matchesCreatedAt(tRow.created_at, threadCreatedAt, deletedAt)) {
+                  throw new Error(
+                    `リプレイ対象スレッド #${cleanThreadId} の作成日時が一致しないため安全のため中断しました。`
+                  );
+                }
+                const refMap = new Map(refs.map((r) => [r.id, r]));
+                const postsInThread = stmts.getThreadPostsInLeafOrder.all(
+                  cleanThreadId,
+                  cleanThreadId
+                );
+                for (const p of postsInThread) {
+                  const expRef = refMap.get(Number(p.id));
+                  if (expRef && !matchesCreatedAt(p.created_at, expRef.created_at, deletedAt)) {
+                    throw new Error(
+                      `スレッド #${cleanThreadId} 内投稿 #${p.id} の作成日時が一致しないため安全のため中断しました。`
+                    );
+                  }
+                }
+                for (const p of postsInThread) {
+                  const pid = Number(p.id);
+                  detachedMediaCount += detachMediaForPostsInTx(
+                    [pid],
+                    'RESTORE_JOURNAL_REPLAY',
+                    utcNowIso
+                  ).length;
+                  purgedPosts += Number(stmts.deletePostById.run(pid).changes ?? 0);
+                }
+                purgedThreads += Number(stmts.deleteThreadById.run(cleanThreadId).changes ?? 0);
+              }
+            }
+          }
+
+          for (const aid of assets) {
+            const dr = forceDetachAndMarkMediaDeletingInTx(aid, 'RESTORE_JOURNAL_REPLAY', utcNowIso);
+            if (dr.detachedPostLinks > 0 || dr.markedDeleting) {
+              detachedMediaCount += 1;
+            }
+          }
+
           return {
-            assetId: cleanAssetId,
-            existed: Boolean(existing),
-            detachedPostLinks: Number(detachedInfo.changes ?? 0),
-            markedDeleting: Number(markedInfo.changes ?? 0) > 0,
+            softDeletedPosts,
+            purgedPosts,
+            purgedThreads,
+            detachedMediaCount,
           };
         });
       },
@@ -3153,6 +3620,7 @@ function createBoardDb(options = {}) {
 
       getMediaStats() {
         const row = stmts.getMediaStatsSummary.get();
+        const pendingOutbox = stmts.countPendingDeleteJournalOutbox.get();
         return {
           processingCount: Number(row?.processing_count ?? 0),
           pendingCount: Number(row?.pending_count ?? 0),
@@ -3161,6 +3629,7 @@ function createBoardDb(options = {}) {
           deletedCount: Number(row?.deleted_count ?? 0),
           storedBytes: Number(row?.stored_bytes ?? 0),
           reservedStoredBytes: Number(row?.reserved_stored_bytes ?? 0),
+          pendingDeleteJournalCount: Number(pendingOutbox?.cnt ?? 0),
         };
       },
 

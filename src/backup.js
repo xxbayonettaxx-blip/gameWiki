@@ -4,13 +4,11 @@
 // 目的:
 //   - SQLite 本番DBを VACUUM INTO により一貫性を保った状態でオンライン複製する。
 //   - schema_version >= 5 の環境では DB + 配信中画像(assets) + 削除ジャーナル + SHA-256
-//     マニフェストを統合バンドル（backups/latest）としてステージング検証後に原子的に切り替える。
-//   - v5 リストア時は fail-closed でマニフェスト・全ファイル SHA-256 を検証したうえで、
-//     DB・画像展開、全セッション無効化、DB外削除ジャーナルのリプレイ、最終自己監査を行う。
-// セキュリティ・可用性設計:
-//   - manifest.json / エラー出力に投稿本文・ユーザー名・秘密値・ホスト情報を含めない。
-//   - バックアップ中は storage の .backup.lock を取得し、GC との削除競合を排他制御する。
-//   - v4 以下の環境（ロールバック時等）では従来通りの runBackup() のみ実行し backups/latest を上書きしない。
+//     マニフェストを不変世代ディレクトリ（generations/<genId>/）へ検証付きで保存し、
+//     単一ポインタファイル（current.json）の原子的置換により中断空白ゼロで切り替える（P2-2）。
+//   - リストア時は期待環境名（media_env）の強制一致（P1-4）、最新削除記録の連続性・鮮度照合
+//     （暗黙フォールバック廃止、P1-2）、元DB＋WAL＋SHMの3点退避（P2-1）、投稿・スレッド・
+//     画像の全削除再適用＋最終自己監査（P1-1）を fail-closed で実施する。
 // ---------------------------------------------------------------------------
 
 'use strict';
@@ -27,13 +25,23 @@ const {
 } = require('./db');
 const { resolveAssetsDir, createLocalStorageAdapter, normalizeSafeObjectKey } = require('./storage');
 const { runMediaGc } = require('./media');
-const { createMediaDeleteJournal, resolveDeleteJournalPath } = require('./media_journal');
+const {
+  JOURNAL_SCHEMA_VERSION,
+  assertJournalChainExtendsBaseline,
+  createMediaDeleteJournal,
+  flushDeleteJournalOutbox,
+  parseAndInspectJournalFile,
+  resolveDeleteJournalPath,
+} = require('./media_journal');
 const { validateMediaAssetId } = require('./validators');
 
 const BUNDLE_FORMAT_V5 = 'basic_board_backup_v5';
+const BACKUP_POINTER_FORMAT_V1 = 'basic_board_backup_pointer_v1';
 const EXPECTED_SCHEMA_V5 = 5;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const ISO_UTC_MS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+const SAFE_GENERATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{3,80}$/;
+const SAFE_MEDIA_ENV_RE = /^[a-z0-9_-]{1,16}$/i;
 
 function normalizeUtcIsoStrict(rawValue) {
   if (typeof rawValue !== 'string' || !rawValue.trim()) {
@@ -44,6 +52,15 @@ function normalizeUtcIsoStrict(rawValue) {
     throw new Error(`タイムスタンプ形式が不正です: ${rawValue}`);
   }
   return parsed.toISOString();
+}
+
+function validateExpectedMediaEnv(rawEnv, label = '期待環境名 (MEDIA_ENV)') {
+  if (typeof rawEnv !== 'string' || !SAFE_MEDIA_ENV_RE.test(rawEnv.trim())) {
+    throw new Error(
+      `${label} が未指定または不正です (prod / test / dev 等を明示してください): ${String(rawEnv || '(empty)')}`
+    );
+  }
+  return rawEnv.trim();
 }
 
 function sha256Buffer(buf) {
@@ -96,11 +113,53 @@ function ensureSecureDir(dirPath, mode = 0o700) {
   }
 }
 
+function writeFileAtomicSecure(targetPath, contentStr, mode = 0o600) {
+  assertNotSymlinkPath(targetPath, path.basename(targetPath));
+  const dir = path.dirname(targetPath);
+  ensureSecureDir(dir, 0o700);
+  const tmpName = `.${path.basename(targetPath)}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  const tmpPath = path.join(dir, tmpName);
+  try {
+    const fd = fs.openSync(
+      tmpPath,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0),
+      mode
+    );
+    try {
+      fs.writeSync(fd, contentStr, null, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (process.platform !== 'win32') {
+      fs.chmodSync(tmpPath, mode);
+    }
+    fs.renameSync(tmpPath, targetPath);
+    if (process.platform !== 'win32') {
+      fs.chmodSync(targetPath, mode);
+    }
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) {
+        fs.unlinkSync(tmpPath);
+      }
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
+  }
+}
+
 function removeDirWithRetry(dirPath) {
   if (!dirPath || !fs.existsSync(dirPath)) {
     return;
   }
   fs.rmSync(dirPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+}
+
+function isPathSameOrInside(parentPath, childPath) {
+  const rel = path.relative(path.resolve(parentPath), path.resolve(childPath));
+  return rel === '' || (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel));
 }
 
 function resolveBackupBundleDir(inputPath = process.env.BACKUP_BUNDLE_DIR || './data/backups') {
@@ -188,7 +247,7 @@ function inspectDatabaseSchemaAndHealth(dbPath, { expectedSchemaVersion = null }
     };
 
     if (schemaVersion < EXPECTED_SCHEMA_V5) {
-      return { schemaVersion, counts: baseCounts, attachedVariants: [] };
+      return { schemaVersion, counts: baseCounts, attachedVariants: [], pendingOutboxIds: [] };
     }
 
     const brokenPostLinks = Number(
@@ -272,6 +331,17 @@ function inspectDatabaseSchemaAndHealth(dbPath, { expectedSchemaVersion = null }
         sha256: String(r.sha256),
       }));
 
+    let pendingOutboxIds = [];
+    const outboxTbl = probe
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'delete_journal_outbox'")
+      .get();
+    if (outboxTbl) {
+      pendingOutboxIds = probe
+        .prepare(`SELECT id FROM delete_journal_outbox WHERE flushed_at IS NULL ORDER BY id ASC`)
+        .all()
+        .map((r) => Number(r.id));
+    }
+
     return {
       schemaVersion,
       counts: {
@@ -281,6 +351,7 @@ function inspectDatabaseSchemaAndHealth(dbPath, { expectedSchemaVersion = null }
       },
       attachedVariants,
       uncommittedAssetIds,
+      pendingOutboxIds,
     };
   } finally {
     probe.close();
@@ -301,10 +372,7 @@ function validateManifestObject(rawManifest) {
   if (!ISO_UTC_MS_RE.test(createdAt)) {
     throw new Error('manifest.created_at が UTC ISO 形式ではありません。');
   }
-  const mediaEnv = String(rawManifest.media_env || '').trim();
-  if (!mediaEnv) {
-    throw new Error('manifest.media_env が空です。');
-  }
+  const mediaEnv = validateExpectedMediaEnv(rawManifest.media_env, 'manifest.media_env');
 
   const dbMeta = rawManifest.db;
   if (!dbMeta || typeof dbMeta !== 'object' || dbMeta.filename !== 'board_backup.db') {
@@ -333,6 +401,17 @@ function validateManifestObject(rawManifest) {
     }
     if (typeof journalMeta.sha256 !== 'string' || !SHA256_HEX_RE.test(journalMeta.sha256)) {
       throw new Error('manifest.journal.sha256 が不正です。');
+    }
+    if (journalMeta.last_seq !== undefined) {
+      if (!Number.isSafeInteger(journalMeta.last_seq) || journalMeta.last_seq < 0) {
+        throw new Error('manifest.journal.last_seq が不正です。');
+      }
+      if (
+        typeof journalMeta.last_entry_sha256 !== 'string' ||
+        !SHA256_HEX_RE.test(journalMeta.last_entry_sha256)
+      ) {
+        throw new Error('manifest.journal.last_entry_sha256 が不正です。');
+      }
     }
   }
 
@@ -392,10 +471,6 @@ function validateManifestObject(rawManifest) {
 
 /**
  * 既存の単体 SQLite オンラインバックアップ関数（v2/v3/v4 互換維持）
- *
- * @param {object} [options]
- * @param {string} [options.srcPath]
- * @param {string} [options.destPath]
  */
 function runBackup(options = {}) {
   const rawSrc = options.srcPath || process.env.DB_PATH || './data/board.db';
@@ -462,20 +537,161 @@ function runBackup(options = {}) {
 }
 
 /**
- * v5 統合バックアップバンドルの完全検証（fail-closed）
- * - マニフェスト構造・DB quick_check/FK/参照整合性・DB/画像の全 SHA-256・余剰ファイル不在を検証する。
- *
- * @param {string} bundleDir
- * @param {object} [options]
- * @param {string} [options.expectedMediaEnv]
+ * バックアップポインタ（current.json）から最新有効世代ディレクトリを解決・検証する（P2-2）。
+ * 旧レイアウト（latest/manifest.json のみ）に対する移行互換も持つ。
  */
-function verifyIntegratedBackupBundle(bundleDir, options = {}) {
-  const resolvedBundleDir = path.resolve(bundleDir);
-  const rootStat = assertNotSymlinkPath(resolvedBundleDir, 'バックアップバンドル');
-  if (!rootStat || !rootStat.isDirectory()) {
-    throw new Error(`バックアップバンドルディレクトリが存在しません: ${resolvedBundleDir}`);
+function resolveLatestBackupBundleDir(bundleBaseDir, { expectedMediaEnv = null } = {}) {
+  const baseDir = resolveBackupBundleDir(bundleBaseDir);
+  const baseStat = assertNotSymlinkPath(baseDir, 'バックアップディレクトリ');
+  if (!baseStat || !baseStat.isDirectory()) {
+    throw new Error(`バックアップディレクトリが存在しません: ${baseDir}`);
   }
 
+  const pointerPath = path.join(baseDir, 'current.json');
+  const ptrStat = assertNotSymlinkPath(pointerPath, 'バックアップポインタ current.json');
+  if (ptrStat) {
+    if (!ptrStat.isFile()) {
+      throw new Error(`current.json が通常ファイルではありません: ${pointerPath}`);
+    }
+    let ptr;
+    try {
+      ptr = JSON.parse(fs.readFileSync(pointerPath, 'utf8'));
+    } catch {
+      throw new Error('current.json の JSON パースに失敗しました。');
+    }
+    if (!ptr || typeof ptr !== 'object' || Array.isArray(ptr)) {
+      throw new Error('current.json の形式が不正です。');
+    }
+    if (ptr.pointer_format !== BACKUP_POINTER_FORMAT_V1) {
+      throw new Error(`未対応の pointer_format です: ${String(ptr.pointer_format)}`);
+    }
+    if (typeof ptr.generation_id !== 'string' || !SAFE_GENERATION_ID_RE.test(ptr.generation_id)) {
+      throw new Error(`current.json の generation_id が不正です: ${String(ptr.generation_id)}`);
+    }
+    if (ptr.relative_dir !== `generations/${ptr.generation_id}`) {
+      throw new Error(`current.json の relative_dir が不正です: ${String(ptr.relative_dir)}`);
+    }
+    if (ptr.schema_version !== EXPECTED_SCHEMA_V5) {
+      throw new Error(`current.json の schema_version が不正です: ${String(ptr.schema_version)}`);
+    }
+    const ptrEnv = validateExpectedMediaEnv(ptr.media_env, 'current.json media_env');
+    if (expectedMediaEnv) {
+      const cleanExpected = validateExpectedMediaEnv(expectedMediaEnv);
+      if (ptrEnv !== cleanExpected) {
+        throw new Error(
+          `current.json の環境名 (media_env) が一致しません (期待: ${cleanExpected}, 実際: ${ptrEnv})`
+        );
+      }
+    }
+    if (typeof ptr.manifest_sha256 !== 'string' || !SHA256_HEX_RE.test(ptr.manifest_sha256)) {
+      throw new Error('current.json の manifest_sha256 が不正です。');
+    }
+
+    const gensDir = path.join(baseDir, 'generations');
+    const gensStat = assertNotSymlinkPath(gensDir, 'generations ディレクトリ');
+    if (!gensStat || !gensStat.isDirectory()) {
+      throw new Error(`generations ディレクトリが見つかりません: ${gensDir}`);
+    }
+
+    const genDir = path.join(gensDir, ptr.generation_id);
+    const genStat = assertNotSymlinkPath(genDir, '対象世代ディレクトリ');
+    if (!genStat || !genStat.isDirectory()) {
+      throw new Error(`ポインタ参照先の世代ディレクトリが見つかりません: ${genDir}`);
+    }
+
+    const manifestPath = path.join(genDir, 'manifest.json');
+    const mfStat = assertNotSymlinkPath(manifestPath, 'manifest.json');
+    if (!mfStat || !mfStat.isFile()) {
+      throw new Error(`世代ディレクトリ内に manifest.json がありません: ${manifestPath}`);
+    }
+    const actualManifestSha = hashFileSha256(manifestPath);
+    if (actualManifestSha !== ptr.manifest_sha256) {
+      throw new Error('current.json の manifest_sha256 が世代内の manifest.json と一致しません。');
+    }
+    return genDir;
+  }
+
+  // 旧レイアウト（latest/manifest.json）互換
+  const legacyLatestDir = path.join(baseDir, 'latest');
+  const legacyManifest = path.join(legacyLatestDir, 'manifest.json');
+  const legacyStat = assertNotSymlinkPath(legacyLatestDir, 'legacy latest ディレクトリ');
+  if (legacyStat && legacyStat.isDirectory() && fs.existsSync(legacyManifest)) {
+    if (expectedMediaEnv) {
+      const parsed = JSON.parse(fs.readFileSync(legacyManifest, 'utf8'));
+      const cleanExpected = validateExpectedMediaEnv(expectedMediaEnv);
+      if (parsed?.media_env !== cleanExpected) {
+        throw new Error(
+          `バックアップの環境名 (media_env) が一致しません (期待: ${cleanExpected}, 実際: ${String(parsed?.media_env)})`
+        );
+      }
+    }
+    return legacyLatestDir;
+  }
+
+  throw new Error(`v5 統合バックアップが見つかりません (current.json 不在): ${baseDir}`);
+}
+
+/**
+ * current.json 欠損や切替中断時に generations/ 配下から最新の全量検証済み世代を探索・回収する（P2-2）。
+ */
+function recoverLatestValidGeneration(bundleBaseDir, { expectedMediaEnv = null } = {}) {
+  const baseDir = resolveBackupBundleDir(bundleBaseDir);
+  const gensDir = path.join(baseDir, 'generations');
+  const gensStat = assertNotSymlinkPath(gensDir, 'generations ディレクトリ');
+  if (!gensStat || !gensStat.isDirectory()) {
+    throw new Error(`generations ディレクトリが存在しないため回収できません: ${gensDir}`);
+  }
+  const cleanExpectedEnv = expectedMediaEnv ? validateExpectedMediaEnv(expectedMediaEnv) : null;
+
+  const entries = fs
+    .readdirSync(gensDir, { withFileTypes: true })
+    .filter((d) => !d.name.startsWith('.') && SAFE_GENERATION_ID_RE.test(d.name))
+    .map((d) => d.name)
+    .sort()
+    .reverse();
+
+  for (const genId of entries) {
+    const candDir = path.join(gensDir, genId);
+    try {
+      const st = fs.lstatSync(candDir);
+      if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      const verified = verifyIntegratedBackupBundle(candDir, {
+        ...(cleanExpectedEnv ? { expectedMediaEnv: cleanExpectedEnv } : {}),
+      });
+      return {
+        generationId: genId,
+        bundleDir: candDir,
+        manifest: verified.manifest,
+        manifestSha256: verified.manifestSha256,
+      };
+    } catch {
+      // 未完成または破損世代はスキップし、直前の健全世代を探索する
+    }
+  }
+
+  throw new Error(`検証可能な有効世代が ${gensDir} 内に見つかりませんでした。`);
+}
+
+/**
+ * v5 統合バックアップバンドルの完全検証（fail-closed）
+ * - 直接世代ディレクトリまたはベースディレクトリ（current.json 経由）の双方を受け付ける。
+ */
+function verifyIntegratedBackupBundle(bundleDirOrBase, options = {}) {
+  let resolvedInput = path.resolve(bundleDirOrBase);
+  const inputStat = assertNotSymlinkPath(resolvedInput, 'バックアップバンドル');
+  if (!inputStat || !inputStat.isDirectory()) {
+    throw new Error(`バックアップバンドルディレクトリが存在しません: ${resolvedInput}`);
+  }
+
+  const directManifestPath = path.join(resolvedInput, 'manifest.json');
+  const pointerPath = path.join(resolvedInput, 'current.json');
+  if (!fs.existsSync(directManifestPath) && fs.existsSync(pointerPath)) {
+    resolvedInput = resolveLatestBackupBundleDir(resolvedInput, {
+      expectedMediaEnv: options.expectedMediaEnv || null,
+    });
+  }
+
+  const resolvedBundleDir = resolvedInput;
   const manifestPath = path.join(resolvedBundleDir, 'manifest.json');
   const manifestStat = assertNotSymlinkPath(manifestPath, 'manifest.json');
   if (!manifestStat || !manifestStat.isFile()) {
@@ -489,11 +705,15 @@ function verifyIntegratedBackupBundle(bundleDir, options = {}) {
     throw new Error('manifest.json の JSON パースに失敗しました。');
   }
   const manifest = validateManifestObject(parsedManifest);
+  const manifestSha256 = hashFileSha256(manifestPath);
 
-  if (options.expectedMediaEnv && manifest.media_env !== options.expectedMediaEnv) {
-    throw new Error(
-      `manifest.media_env が一致しません (期待: ${options.expectedMediaEnv}, 実際: ${manifest.media_env})`
-    );
+  if (options.expectedMediaEnv) {
+    const cleanExpectedEnv = validateExpectedMediaEnv(options.expectedMediaEnv);
+    if (manifest.media_env !== cleanExpectedEnv) {
+      throw new Error(
+        `manifest.media_env が一致しません (期待: ${cleanExpectedEnv}, 実際: ${manifest.media_env})`
+      );
+    }
   }
 
   // DB ファイルサイズ・SHA-256・内部状態検証
@@ -583,8 +803,9 @@ function verifyIntegratedBackupBundle(bundleDir, options = {}) {
     }
   }
 
-  // 削除ジャーナル同封分の整合検証
+  // 削除ジャーナル同封分の整合・チェーン・環境検証
   const bundleJournalPath = path.join(resolvedBundleDir, 'audit', 'media_delete_journal.jsonl');
+  let journalInfo = null;
   if (manifest.journal.included) {
     const jStat = assertNotSymlinkPath(bundleJournalPath, 'バンドル内削除ジャーナル');
     if (!jStat || !jStat.isFile()) {
@@ -597,9 +818,20 @@ function verifyIntegratedBackupBundle(bundleDir, options = {}) {
     if (jSha !== manifest.journal.sha256) {
       throw new Error('バンドル内削除ジャーナルの SHA-256 が manifest と一致しません。');
     }
-    const parsedEntries = createMediaDeleteJournal({ journalPath: bundleJournalPath }).readEntries();
-    if (parsedEntries.length !== manifest.journal.entries_count) {
+    journalInfo = parseAndInspectJournalFile(bundleJournalPath, {
+      expectedMediaEnv: manifest.media_env,
+    });
+    if (journalInfo.entriesCount !== manifest.journal.entries_count) {
       throw new Error('バンドル内削除ジャーナルの行数が manifest と一致しません。');
+    }
+    if (manifest.journal.last_seq !== undefined) {
+      if (
+        journalInfo.formatVersion !== JOURNAL_SCHEMA_VERSION ||
+        journalInfo.lastSeq !== manifest.journal.last_seq ||
+        journalInfo.lastEntrySha256 !== manifest.journal.last_entry_sha256
+      ) {
+        throw new Error('バンドル内削除ジャーナルの連番または最終ハッシュが manifest と一致しません。');
+      }
     }
   } else if (fs.existsSync(bundleJournalPath)) {
     throw new Error('manifest.journal.included=false ですが削除ジャーナルファイルが存在します。');
@@ -610,17 +842,21 @@ function verifyIntegratedBackupBundle(bundleDir, options = {}) {
     bundleDir: resolvedBundleDir,
     dbPath,
     manifestPath,
+    manifestSha256,
     manifest,
+    journalInfo,
     uncommittedAssetIds: dbInfo.uncommittedAssetIds,
+    pendingOutboxIds: dbInfo.pendingOutboxIds || [],
   };
 }
 
 /**
  * v5 統合バックアップ実行:
- *   1. assets/.backup.lock を取得し GC と排他
- *   2. 一時ステージング領域へ DB VACUUM INTO + attached 画像複製 + ジャーナル複製 + manifest.json 作成
- *   3. ステージング全量検証 (verifyIntegratedBackupBundle)
- *   4. 既存 latest -> previous 退避 → staging -> latest 原子的切替（失敗時は rollback）
+ *   1. Live DB の delete_journal_outbox 未転記を確認・フラッシュ（未転記が残る場合は fail-closed 拒否）
+ *   2. 削除ジャーナルを初期化・チェーン検証
+ *   3. assets/.backup.lock 取得 ＋ generations/.staging-* へ VACUUM INTO + 画像 + ジャーナル複製 + 全量検証
+ *   4. generations/<genId>/ へ昇格後、current.json を単一原子的置換で切替（中断空白ゼロ）
+ *   5. 切替完了後に旧世代ディレクトリを掃除
  */
 function runIntegratedBackup(options = {}) {
   const srcPath = resolveProjectDbPath(options.srcPath || process.env.DB_PATH || './data/board.db');
@@ -628,10 +864,18 @@ function runIntegratedBackup(options = {}) {
     options.bundleBaseDir || process.env.BACKUP_BUNDLE_DIR || './data/backups'
   );
   const assetsDir = resolveAssetsDir(options.assetsDir || process.env.ASSETS_DIR || './data/assets');
-  const mediaEnv = String(options.mediaEnv || process.env.MEDIA_ENV || 'dev').trim();
+  const mediaEnv = validateExpectedMediaEnv(options.mediaEnv || process.env.MEDIA_ENV || 'dev', 'MEDIA_ENV');
   const journalPath = resolveDeleteJournalPath(
     options.journalPath || process.env.MEDIA_DELETE_JOURNAL_PATH || './data/audit/media_delete_journal.jsonl'
   );
+  const rawMirrorPath =
+    options.mirrorJournalPath !== undefined
+      ? options.mirrorJournalPath
+      : process.env.MEDIA_DELETE_JOURNAL_MIRROR_PATH;
+  const mirrorJournalPath =
+    typeof rawMirrorPath === 'string' && rawMirrorPath.trim()
+      ? resolveDeleteJournalPath(rawMirrorPath)
+      : null;
   const backupCreatedAt = normalizeUtcIsoStrict(options.nowIso || new Date().toISOString());
   const beforePromoteHook = typeof options.beforePromoteHook === 'function' ? options.beforePromoteHook : null;
 
@@ -646,17 +890,66 @@ function runIntegratedBackup(options = {}) {
     throw new Error(`元データベースが空（0バイト）のためバックアップを中断しました: ${srcPath}`);
   }
 
-  ensureSecureDir(bundleBaseDir, 0o700);
-  const latestDir = path.join(bundleBaseDir, 'latest');
-  assertNotSymlinkPath(latestDir, 'latest バックアップディレクトリ');
+  const liveJournal = createMediaDeleteJournal({
+    journalPath,
+    mediaEnv,
+    mirrorPath: mirrorJournalPath,
+  });
 
-  const uniqueSuffix = `${Date.now()}-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
-  const stagingDir = path.join(bundleBaseDir, `.staging-${uniqueSuffix}`);
-  const previousDir = path.join(bundleBaseDir, `.previous-${uniqueSuffix}`);
+  // 0. 削除ジャーナル初期化＋未転記 Outbox の事前チェックとフラッシュ（P1-3 fail-closed）
+  liveJournal.ensureInitialized({ mediaEnv, nowIso: backupCreatedAt });
+  function ensureOutboxFlushedOrThrow() {
+    let probeOutboxCount = 0;
+    const roProbe = new DatabaseSync(srcPath, { readOnly: true });
+    try {
+      const hasTbl = roProbe
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'delete_journal_outbox'")
+        .get();
+      if (hasTbl) {
+        probeOutboxCount = Number(
+          roProbe.prepare('SELECT COUNT(*) AS cnt FROM delete_journal_outbox WHERE flushed_at IS NULL').get()?.cnt ?? 0
+        );
+      }
+    } finally {
+      roProbe.close();
+    }
+    if (probeOutboxCount > 0) {
+      const rwDb = createBoardDb({ dbPath: srcPath });
+      try {
+        flushDeleteJournalOutbox({
+          db: rwDb,
+          journal: liveJournal,
+          nowIso: backupCreatedAt,
+          throwOnError: true,
+        });
+        const remaining = rwDb.countPendingDeleteJournalOutbox();
+        if (remaining > 0) {
+          throw new Error(`未転記の削除ジャーナル Outbox が ${remaining} 件残っているためバックアップを中断しました。`);
+        }
+      } finally {
+        rwDb.close();
+      }
+    }
+  }
+  ensureOutboxFlushedOrThrow();
+
+  ensureSecureDir(bundleBaseDir, 0o700);
+  const generationsDir = path.join(bundleBaseDir, 'generations');
+  ensureSecureDir(generationsDir, 0o700);
+  const pointerPath = path.join(bundleBaseDir, 'current.json');
+
+  const compactTs = backupCreatedAt.replace(/[-:.]/g, '');
+  const genId = `${compactTs}-${crypto.randomBytes(4).toString('hex')}`;
+  if (!SAFE_GENERATION_ID_RE.test(genId)) {
+    throw new Error(`生成された generationId が不正です: ${genId}`);
+  }
+  const stagingDir = path.join(generationsDir, `.staging-${genId}`);
+  const finalGenDir = path.join(generationsDir, genId);
 
   const liveStorage = createLocalStorageAdapter({ rootDir: assetsDir, envName: mediaEnv });
   const lockInfo = liveStorage.acquireBackupLock({ holder: 'integrated-backup' });
 
+  let promotedDirCreated = false;
   try {
     ensureSecureDir(stagingDir, 0o700);
     const stagingDbPath = path.join(stagingDir, 'board_backup.db');
@@ -688,10 +981,13 @@ function runIntegratedBackup(options = {}) {
       }
     }
 
-    // 2. スナップショットDBから attached 画像一覧・整合性を厳格抽出
+    // 2. スナップショットDB検証＋スナップショット時点の削除ジャーナル同封整合チェック
     const snapInfo = inspectDatabaseSchemaAndHealth(stagingDbPath, {
       expectedSchemaVersion: EXPECTED_SCHEMA_V5,
     });
+    if (snapInfo.pendingOutboxIds.length > 0) {
+      ensureOutboxFlushedOrThrow();
+    }
 
     const stagingStorage = createLocalStorageAdapter({
       rootDir: stagingAssetsDir,
@@ -729,36 +1025,41 @@ function runIntegratedBackup(options = {}) {
       });
     }
 
-    // 3. 削除ジャーナルの検証・スナップショット時点のコピー同封
-    const liveJournalStat = assertNotSymlinkPath(journalPath, '削除ジャーナル');
-    let journalMeta = {
-      included: false,
-      filename: null,
-      entries_count: 0,
-      size_bytes: 0,
-      sha256: null,
-    };
-    if (liveJournalStat) {
-      if (!liveJournalStat.isFile()) {
-        throw new Error(`削除ジャーナルパスが通常ファイルではありません: ${journalPath}`);
-      }
-      const entries = createMediaDeleteJournal({ journalPath }).readEntries();
-      const stagingAuditDir = path.join(stagingDir, 'audit');
-      ensureSecureDir(stagingAuditDir, 0o700);
-      const stagingJournalPath = path.join(stagingAuditDir, 'media_delete_journal.jsonl');
-      fs.copyFileSync(journalPath, stagingJournalPath);
-      if (process.platform !== 'win32') {
-        fs.chmodSync(stagingJournalPath, 0o600);
-      }
-      const stJStat = fs.statSync(stagingJournalPath);
-      journalMeta = {
-        included: true,
-        filename: 'audit/media_delete_journal.jsonl',
-        entries_count: entries.length,
-        size_bytes: stJStat.size,
-        sha256: hashFileSha256(stagingJournalPath),
-      };
+    // 3. 削除ジャーナル（v2 ヘッダ＋連鎖含む）を検査・同封（常に included=true）
+    const liveJournalInfo = liveJournal.inspect({ expectedMediaEnv: mediaEnv });
+    if (!liveJournalInfo.exists || liveJournalInfo.formatVersion !== JOURNAL_SCHEMA_VERSION) {
+      throw new Error('有効な v2 削除ジャーナルが存在しないため統合バックアップを中断しました。');
     }
+    if (snapInfo.pendingOutboxIds.length > 0) {
+      const recordedOutboxIds = new Set(
+        liveJournalInfo.entries.map((e) => e.outbox_id).filter((id) => id !== null)
+      );
+      for (const pendingId of snapInfo.pendingOutboxIds) {
+        if (!recordedOutboxIds.has(pendingId)) {
+          throw new Error(
+            `スナップショット時点の削除 Outbox ID=${pendingId} が削除ジャーナルに未反映のためバックアップを中断しました。`
+          );
+        }
+      }
+    }
+
+    const stagingAuditDir = path.join(stagingDir, 'audit');
+    ensureSecureDir(stagingAuditDir, 0o700);
+    const stagingJournalPath = path.join(stagingAuditDir, 'media_delete_journal.jsonl');
+    fs.copyFileSync(journalPath, stagingJournalPath);
+    if (process.platform !== 'win32') {
+      fs.chmodSync(stagingJournalPath, 0o600);
+    }
+    const stJStat = fs.statSync(stagingJournalPath);
+    const journalMeta = {
+      included: true,
+      filename: 'audit/media_delete_journal.jsonl',
+      entries_count: liveJournalInfo.entriesCount,
+      last_seq: liveJournalInfo.lastSeq,
+      last_entry_sha256: liveJournalInfo.lastEntrySha256,
+      size_bytes: stJStat.size,
+      sha256: hashFileSha256(stagingJournalPath),
+    };
 
     // 4. manifest.json 生成＆ステージング全量検証
     const dbFileStat = fs.statSync(stagingDbPath);
@@ -778,48 +1079,65 @@ function runIntegratedBackup(options = {}) {
     };
 
     const manifestPath = path.join(stagingDir, 'manifest.json');
-    fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
-    if (process.platform !== 'win32') {
-      fs.chmodSync(manifestPath, 0o600);
-    }
+    writeFileAtomicSecure(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 0o600);
 
     const verified = verifyIntegratedBackupBundle(stagingDir, { expectedMediaEnv: mediaEnv });
+
+    // 5. 不変世代ディレクトリへ確定昇格 → フック → 単一ポインタ current.json を原子的切替
+    fs.renameSync(stagingDir, finalGenDir);
+    promotedDirCreated = true;
+
     if (beforePromoteHook) {
-      beforePromoteHook({ stagingDir, latestDir, manifest: verified.manifest });
+      beforePromoteHook({
+        stagingDir: finalGenDir,
+        generationId: genId,
+        pointerPath,
+        manifest: verified.manifest,
+      });
     }
 
-    // 5. 原子的切替（既存 latest を previous へ退避し、staging を latest へ昇格）
-    const hadPreviousLatest = fs.existsSync(latestDir);
-    if (hadPreviousLatest) {
-      fs.renameSync(latestDir, previousDir);
-    }
-    try {
-      fs.renameSync(stagingDir, latestDir);
-    } catch (promoteErr) {
-      if (hadPreviousLatest && !fs.existsSync(latestDir) && fs.existsSync(previousDir)) {
-        fs.renameSync(previousDir, latestDir);
+    const pointerPayload = {
+      pointer_format: BACKUP_POINTER_FORMAT_V1,
+      generation_id: genId,
+      relative_dir: `generations/${genId}`,
+      media_env: mediaEnv,
+      schema_version: EXPECTED_SCHEMA_V5,
+      created_at: backupCreatedAt,
+      manifest_sha256: verified.manifestSha256,
+    };
+    writeFileAtomicSecure(pointerPath, `${JSON.stringify(pointerPayload, null, 2)}\n`, 0o600);
+
+    // 6. 新ポインタ確立後に古い世代や残骸（および古い legacy latest/ があれば）を安全掃除
+    for (const entry of fs.readdirSync(generationsDir, { withFileTypes: true })) {
+      if (entry.name !== genId) {
+        removeDirWithRetry(path.join(generationsDir, entry.name));
       }
-      throw promoteErr;
     }
-
-    if (hadPreviousLatest && fs.existsSync(previousDir)) {
-      removeDirWithRetry(previousDir);
+    const legacyLatestDir = path.join(bundleBaseDir, 'latest');
+    if (fs.existsSync(legacyLatestDir)) {
+      const lst = assertNotSymlinkPath(legacyLatestDir, 'legacy latest');
+      if (lst && lst.isDirectory()) {
+        removeDirWithRetry(legacyLatestDir);
+      }
     }
 
     return {
       success: true,
       mode: 'integrated_v5',
-      bundleDir: latestDir,
-      dbPath: path.join(latestDir, 'board_backup.db'),
-      manifestPath: path.join(latestDir, 'manifest.json'),
+      bundleBaseDir,
+      pointerPath,
+      generationId: genId,
+      bundleDir: finalGenDir,
+      dbPath: path.join(finalGenDir, 'board_backup.db'),
+      manifestPath: path.join(finalGenDir, 'manifest.json'),
       manifest: verified.manifest,
       lockInfo,
     };
   } catch (err) {
     removeDirWithRetry(stagingDir);
+    if (promotedDirCreated && fs.existsSync(finalGenDir)) {
+      removeDirWithRetry(finalGenDir);
+    }
     throw err;
   } finally {
     liveStorage.releaseBackupLock();
@@ -828,60 +1146,181 @@ function runIntegratedBackup(options = {}) {
 
 /**
  * v5 統合バックアップからの安全なリストア（fail-closed）:
- *   1. バンドルを全量検証（改ざん・欠損時は実データ無変更で即エラー終了）
- *   2. 追記専用削除ジャーナルから manifest.created_at 以降の削除記録を読み出す
- *   3. DB と画像領域を一時ステージ経由で原子的に展開し、旧 WAL/SHM を除去
- *   4. clearAllSessions() 実行＋ロールバック補正＋削除ジャーナル全件強制リプレイ＋即時GC
- *   5. 最終自己監査（broken ref=0・再公開=0・全 attached 画像 SHA-256 一致）
+ *   1. 復元先期待環境（expectedMediaEnv / mediaEnv）を必須検証（暗黙採用禁止: P1-4）
+ *   2. 公開モード時は最新削除ジャーナルの存在・連鎖・連続性を厳格照合（フォールバック禁止: P1-2）
+ *   3. 元 DB + -wal + -shm の 3 点を排他確認の上で退避し、ロールバック時は全3点を復元（P2-1）
+ *   4. 投稿・スレッド・画像の全削除リプレイ（created_at 一致検証付き: P1-1）＋全セッション無効化＋GC
+ *   5. 最終自己監査（削除投稿本文非露出・物理削除スレ/投稿不在・画像再公開0・SHA-256一致）
  */
 function restoreIntegratedBackup(options = {}) {
   if (!options.bundleDir || typeof options.bundleDir !== 'string') {
     throw new Error('restoreIntegratedBackup には bundleDir が必須です。');
   }
 
+  // P1-4: 期待環境名の明示または env 注入を必須とし、bundle からの暗黙採用を禁止
+  const expectedMediaEnv = validateExpectedMediaEnv(
+    options.expectedMediaEnv !== undefined
+      ? options.expectedMediaEnv
+      : options.mediaEnv !== undefined
+        ? options.mediaEnv
+        : process.env.MEDIA_ENV,
+    '復元先期待環境名 (expectedMediaEnv / MEDIA_ENV)'
+  );
+
   const verified = verifyIntegratedBackupBundle(options.bundleDir, {
-    expectedMediaEnv: options.mediaEnv || undefined,
+    expectedMediaEnv,
   });
   const manifest = verified.manifest;
-  const mediaEnv = String(options.mediaEnv || manifest.media_env).trim();
 
-  const destDbPath = resolveProjectDbPath(options.destDbPath || process.env.DB_PATH || './data/board.db');
+  const allowIncompleteJournal = options.allowIncompleteJournal === true;
+  const hasIsolatedDir =
+    typeof options.isolatedDir === 'string' && options.isolatedDir.trim() !== '';
+  if (allowIncompleteJournal && !hasIsolatedDir) {
+    throw new Error(
+      '不完全ジャーナルでのリストア (--allow-incomplete-journal) は --isolated-dir による隔離展開時のみ許可されます。公開用パスへの適用は禁止されています。'
+    );
+  }
+  const isIsolatedRestore = hasIsolatedDir && allowIncompleteJournal;
+
+  let destDbPath;
+  let destAssetsDir;
+  if (hasIsolatedDir) {
+    const isoRoot = path.resolve(options.isolatedDir.trim());
+    assertNotSymlinkPath(isoRoot, '隔離リストア先ディレクトリ');
+    const prodLikeDb = resolveProjectDbPath(options.destDbPath || process.env.DB_PATH || './data/board.db');
+    const prodLikeAssets = resolveAssetsDir(options.destAssetsDir || process.env.ASSETS_DIR || './data/assets');
+    destDbPath = path.join(isoRoot, 'data', 'board.db');
+    destAssetsDir = path.join(isoRoot, 'data', 'assets');
+    if (
+      prodLikeDb !== ':memory:' &&
+      (path.resolve(destDbPath) === path.resolve(prodLikeDb) || isPathSameOrInside(isoRoot, prodLikeDb))
+    ) {
+      throw new Error('隔離先ディレクトリが公開用DBパスと重複しているため拒否しました。');
+    }
+    if (
+      path.resolve(destAssetsDir) === path.resolve(prodLikeAssets) ||
+      isPathSameOrInside(isoRoot, prodLikeAssets)
+    ) {
+      throw new Error('隔離先ディレクトリが公開用アセットパスと重複しているため拒否しました。');
+    }
+  } else {
+    destDbPath = resolveProjectDbPath(options.destDbPath || process.env.DB_PATH || './data/board.db');
+    destAssetsDir = resolveAssetsDir(options.destAssetsDir || process.env.ASSETS_DIR || './data/assets');
+  }
+
   if (destDbPath === ':memory:') {
     throw new Error('インメモリDBへのリストアには対応していません。');
   }
-  const destAssetsDir = resolveAssetsDir(
-    options.destAssetsDir || process.env.ASSETS_DIR || './data/assets'
-  );
+
   const journalPath = resolveDeleteJournalPath(
     options.journalPath || process.env.MEDIA_DELETE_JOURNAL_PATH || './data/audit/media_delete_journal.jsonl'
   );
+  const rawMirrorPath =
+    options.mirrorJournalPath !== undefined
+      ? options.mirrorJournalPath
+      : process.env.MEDIA_DELETE_JOURNAL_MIRROR_PATH;
+  const mirrorJournalPath =
+    typeof rawMirrorPath === 'string' && rawMirrorPath.trim()
+      ? resolveDeleteJournalPath(rawMirrorPath)
+      : null;
   const restoreNowIso = normalizeUtcIsoStrict(options.nowIso || new Date().toISOString());
 
-  // 稼働中バックアップロックが残っている場合は安全のためリストア拒否
-  const preCheckStorage = createLocalStorageAdapter({ rootDir: destAssetsDir, envName: mediaEnv });
-  if (preCheckStorage.isBackupLockActive()) {
-    throw new Error('バックアップロック中のためリストアできません (.backup.lock が有効です)');
+  // P1-2: 公開先復元時は最新削除記録の存在・連鎖連続性・ミラー・未転記 Outbox をファイル変更前に厳格検証
+  let replayEntries = [];
+  if (!isIsolatedRestore) {
+    const liveJournalInfo = parseAndInspectJournalFile(journalPath, {
+      expectedMediaEnv,
+    });
+    if (!liveJournalInfo.exists || liveJournalInfo.sizeBytes === 0) {
+      throw new Error(
+        `最新の削除記録 (${journalPath}) が見つからないため、削除済み内容の再公開を防ぐ目的で公開先へのリストアを中止しました。必要に応じて --isolated-dir と --allow-incomplete-journal で隔離展開してください。`
+      );
+    }
+    if (liveJournalInfo.formatVersion !== JOURNAL_SCHEMA_VERSION) {
+      throw new Error(
+        `最新の削除記録が v2 形式ではないため連鎖照合できません。公開先へのリストアを中止しました。`
+      );
+    }
+    if (!verified.journalInfo || verified.journalInfo.formatVersion !== JOURNAL_SCHEMA_VERSION) {
+      throw new Error(
+        'バックアップバンドル側に照合可能な v2 削除記録が同封されていないため、公開先への完全照合を行えません。'
+      );
+    }
+    assertJournalChainExtendsBaseline(verified.journalInfo, liveJournalInfo, {
+      baselineLabel: 'バックアップ時点の削除記録',
+      currentLabel: '最新の削除記録',
+    });
+
+    if (mirrorJournalPath) {
+      const mirrorInfo = parseAndInspectJournalFile(mirrorJournalPath, { expectedMediaEnv });
+      if (!mirrorInfo.exists || mirrorInfo.sizeBytes === 0) {
+        throw new Error(`指定された別保管先削除記録ミラーが見つかりません: ${mirrorJournalPath}`);
+      }
+      assertJournalChainExtendsBaseline(liveJournalInfo, mirrorInfo, {
+        baselineLabel: '主削除記録',
+        currentLabel: 'ミラー削除記録',
+      });
+      if (mirrorInfo.lastSeq > liveJournalInfo.lastSeq) {
+        throw new Error(
+          `ミラー側の削除記録 (seq=${mirrorInfo.lastSeq}) が主記録 (seq=${liveJournalInfo.lastSeq}) より進んでおり、主記録が欠落しています。`
+        );
+      }
+    }
+
+    // 既存公開DBが開ける場合は、最新ジャーナル未収録の Outbox が残っていないか検査（P1-3）
+    if (fs.existsSync(destDbPath)) {
+      let existingOutboxPending = [];
+      let destCheckProbe = null;
+      try {
+        destCheckProbe = new DatabaseSync(destDbPath, { readOnly: true });
+        const hasOutbox = destCheckProbe
+          .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'delete_journal_outbox'")
+          .get();
+        if (hasOutbox) {
+          existingOutboxPending = destCheckProbe
+            .prepare('SELECT id FROM delete_journal_outbox WHERE flushed_at IS NULL ORDER BY id ASC')
+            .all()
+            .map((r) => Number(r.id));
+        }
+      } catch {
+        // 既存DB自体が破損して開けない災害復旧時は外部最新ジャーナルのみで続行
+      } finally {
+        if (destCheckProbe) {
+          destCheckProbe.close();
+        }
+      }
+      if (existingOutboxPending.length > 0) {
+        const recordedIds = new Set(
+          liveJournalInfo.entries.map((e) => e.outbox_id).filter((id) => id !== null)
+        );
+        const missingIds = existingOutboxPending.filter((id) => !recordedIds.has(id));
+        if (missingIds.length > 0) {
+          throw new Error(
+            `稼働先DBに外部削除記録へ未転記の操作 (outbox_id=${missingIds.join(',')}) が残っているためリストアを中止しました。先にフラッシュまたは隔離展開を行ってください。`
+          );
+        }
+      }
+    }
+
+    const bundleLastSeq = verified.journalInfo.lastSeq;
+    replayEntries = liveJournalInfo.entries.filter(
+      (entry) => entry.seq > bundleLastSeq || entry.deleted_at > manifest.created_at
+    );
+  } else {
+    const optLive = parseAndInspectJournalFile(journalPath, { expectedMediaEnv });
+    if (optLive.exists && optLive.entries.length > 0) {
+      replayEntries = optLive.entries.filter((entry) => entry.deleted_at >= manifest.created_at);
+    } else if (verified.journalInfo) {
+      replayEntries = verified.journalInfo.entries.filter(
+        (entry) => entry.deleted_at >= manifest.created_at
+      );
+    }
   }
 
-  // DB外削除ジャーナルの読出・検証（既存ライブジャーナルを優先し、無ければバンドル同封分をシード）
-  const liveJournal = createMediaDeleteJournal({ journalPath });
-  const liveJournalStat = assertNotSymlinkPath(journalPath, '削除ジャーナル');
-  if (!liveJournalStat && manifest.journal.included) {
-    ensureSecureDir(path.dirname(journalPath), 0o700);
-    fs.copyFileSync(
-      path.join(verified.bundleDir, manifest.journal.filename),
-      journalPath
-    );
-    if (process.platform !== 'win32') {
-      fs.chmodSync(journalPath, 0o600);
-    }
-  }
-  const replayEntries = liveJournal.readEntries({ sinceIso: manifest.created_at });
-  const replayedAssetSet = new Set();
-  for (const entry of replayEntries) {
-    for (const assetId of entry.assets) {
-      replayedAssetSet.add(assetId);
-    }
+  // 稼働中バックアップロックが残っている場合は安全のためリストア拒否
+  const preCheckStorage = createLocalStorageAdapter({ rootDir: destAssetsDir, envName: expectedMediaEnv });
+  if (preCheckStorage.isBackupLockActive()) {
+    throw new Error('バックアップロック中のためリストアできません (.backup.lock が有効です)');
   }
 
   // 一時ステージへ DB と画像群を展開
@@ -890,18 +1329,47 @@ function restoreIntegratedBackup(options = {}) {
   ensureSecureDir(dbParentDir, 0o700);
   ensureSecureDir(assetsParentDir, 0o700);
   assertNotSymlinkPath(destDbPath, 'リストア先DB');
+  assertNotSymlinkPath(`${destDbPath}-wal`, 'リストア先DB WAL');
+  assertNotSymlinkPath(`${destDbPath}-shm`, 'リストア先DB SHM');
   assertNotSymlinkPath(destAssetsDir, 'リストア先assets');
+
+  // P2-1: 元 DB が存在する場合は排他ロック取得可否を確認し、他プロセスの稼働中上書きを阻止
+  const walPath = `${destDbPath}-wal`;
+  const shmPath = `${destDbPath}-shm`;
+  if (fs.existsSync(destDbPath)) {
+    let exclProbe = null;
+    try {
+      exclProbe = new DatabaseSync(destDbPath);
+      exclProbe.exec('PRAGMA busy_timeout = 300;');
+      exclProbe.exec('BEGIN EXCLUSIVE; ROLLBACK;');
+    } catch (lockErr) {
+      throw new Error(
+        `リストア先DBが他プロセスに使用中のため排他取得できません。サービスを停止してから再試行してください: ${lockErr?.message || 'BUSY'}`
+      );
+    } finally {
+      if (exclProbe) {
+        exclProbe.close();
+      }
+    }
+  }
 
   const uniqueSuffix = `${Date.now()}-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
   const tempDbPath = path.join(dbParentDir, `.restore-db-${uniqueSuffix}.db`);
   const prevDbPath = path.join(dbParentDir, `.restore-prev-db-${uniqueSuffix}.db`);
+  const prevWalPath = path.join(dbParentDir, `.restore-prev-wal-${uniqueSuffix}.db-wal`);
+  const prevShmPath = path.join(dbParentDir, `.restore-prev-shm-${uniqueSuffix}.db-shm`);
   const stagingAssetsDir = path.join(assetsParentDir, `.restore-assets-${uniqueSuffix}`);
   const prevAssetsDir = path.join(assetsParentDir, `.restore-prev-assets-${uniqueSuffix}`);
 
   let dbSwapped = false;
   let hadPrevDb = false;
+  let hadPrevWal = false;
+  let hadPrevShm = false;
   let assetsSwapped = false;
   let hadPrevAssets = false;
+
+  const beforeCommitCleanupHook =
+    typeof options.beforeCommitCleanupHook === 'function' ? options.beforeCommitCleanupHook : null;
 
   try {
     fs.copyFileSync(verified.dbPath, tempDbPath);
@@ -912,7 +1380,7 @@ function restoreIntegratedBackup(options = {}) {
     ensureSecureDir(stagingAssetsDir, 0o700);
     const stagingStorage = createLocalStorageAdapter({
       rootDir: stagingAssetsDir,
-      envName: mediaEnv,
+      envName: expectedMediaEnv,
     });
     const bundleStorage = createLocalStorageAdapter({
       rootDir: path.join(verified.bundleDir, 'assets'),
@@ -926,16 +1394,20 @@ function restoreIntegratedBackup(options = {}) {
       stagingStorage.putBuffer(item.object_key, buf);
     }
 
-    // 古い DB / WAL / SHM との原子的差し替え
+    // P2-1: 元 DB + WAL + SHM の 3 点を削除せず一時退避する（失敗時の完全原状回復用）
     hadPrevDb = fs.existsSync(destDbPath);
     if (hadPrevDb) {
       fs.renameSync(destDbPath, prevDbPath);
     }
-    for (const sidecar of [`${destDbPath}-wal`, `${destDbPath}-shm`]) {
-      if (fs.existsSync(sidecar)) {
-        fs.rmSync(sidecar, { force: true });
-      }
+    hadPrevWal = fs.existsSync(walPath);
+    if (hadPrevWal) {
+      fs.renameSync(walPath, prevWalPath);
     }
+    hadPrevShm = fs.existsSync(shmPath);
+    if (hadPrevShm) {
+      fs.renameSync(shmPath, prevShmPath);
+    }
+
     fs.renameSync(tempDbPath, destDbPath);
     dbSwapped = true;
 
@@ -946,10 +1418,18 @@ function restoreIntegratedBackup(options = {}) {
     fs.renameSync(stagingAssetsDir, destAssetsDir);
     assetsSwapped = true;
 
-    // リストア後処理: 全セッション無効化 + 孤立補正 + 削除ジャーナルリプレイ + GC + 最終自己監査
-    const restoredStorage = createLocalStorageAdapter({ rootDir: destAssetsDir, envName: mediaEnv });
+    // リストア後処理: 全セッション無効化 + 未確定破棄 + P1-1 全削除リプレイ + GC
+    const restoredStorage = createLocalStorageAdapter({ rootDir: destAssetsDir, envName: expectedMediaEnv });
     let gcResult;
-    let replayedDetachedCount = 0;
+    let replayedSoftDeletedPosts = 0;
+    let replayedPurgedPosts = 0;
+    let replayedPurgedThreads = 0;
+    let replayedDetachedMedia = 0;
+    const replayedAssetSet = new Set();
+    const expectedSoftDeletedPostIds = new Set();
+    const expectedPurgedPostIds = new Set();
+    const expectedPurgedThreadIds = new Set();
+
     const db = createBoardDb({ dbPath: destDbPath });
     try {
       db.clearAllSessions();
@@ -964,14 +1444,37 @@ function restoreIntegratedBackup(options = {}) {
         );
       }
 
-      for (const assetId of replayedAssetSet) {
-        const res = db.forceDetachAndMarkMediaDeleting(
-          assetId,
-          'RESTORE_JOURNAL_REPLAY',
-          restoreNowIso
-        );
-        if (res.detachedPostLinks > 0 || res.markedDeleting) {
-          replayedDetachedCount += 1;
+      for (const entry of replayEntries) {
+        const repRes = db.replayDeleteJournalEntry(entry, restoreNowIso);
+        replayedSoftDeletedPosts += repRes.softDeletedPosts;
+        replayedPurgedPosts += repRes.purgedPosts;
+        replayedPurgedThreads += repRes.purgedThreads;
+        replayedDetachedMedia += repRes.detachedMediaCount;
+
+        for (const aid of entry.assets || []) {
+          replayedAssetSet.add(aid);
+        }
+        const entryPostIds = entry.post_ids || [];
+        if (
+          entry.action === 'admin_delete_post' ||
+          entry.action === 'cli_delete' ||
+          entry.action === 'startup_reconcile' ||
+          entry.action === 'cli_reconcile'
+        ) {
+          for (const pid of entryPostIds) {
+            expectedSoftDeletedPostIds.add(pid);
+          }
+        } else if (entry.action === 'cli_purge_tree') {
+          for (const pid of entryPostIds) {
+            expectedPurgedPostIds.add(pid);
+          }
+        } else if (entry.action === 'admin_purge_thread' || entry.action === 'cli_purge_thread') {
+          if (entry.thread_id !== null && entry.thread_id !== undefined) {
+            expectedPurgedThreadIds.add(Number(entry.thread_id));
+          }
+          for (const pid of entryPostIds) {
+            expectedPurgedPostIds.add(pid);
+          }
         }
       }
 
@@ -980,10 +1483,39 @@ function restoreIntegratedBackup(options = {}) {
       db.close();
     }
 
-    // 最終自己監査（broken ref=0 / 再公開=0 / 全 attached 画像 SHA-256 一致）
+    if (beforeCommitCleanupHook) {
+      beforeCommitCleanupHook({ destDbPath, destAssetsDir, restoreNowIso });
+    }
+
+    // 最終自己監査（P1-1 再公開ゼロ + broken ref=0 + 全 attached 画像 SHA-256 一致）
     const auditedDb = inspectDatabaseSchemaAndHealth(destDbPath, {
       expectedSchemaVersion: EXPECTED_SCHEMA_V5,
     });
+    const auditProbe = new DatabaseSync(destDbPath, { readOnly: true });
+    try {
+      const checkSoftStmt = auditProbe.prepare('SELECT id, is_deleted, is_pinned FROM posts WHERE id = ?');
+      for (const pid of expectedSoftDeletedPostIds) {
+        const row = checkSoftStmt.get(pid);
+        if (row && (Number(row.is_deleted) !== 1 || Number(row.is_pinned) !== 0)) {
+          throw new Error(`リストア後自己監査: 削除済み投稿 #${pid} が再公開状態です。`);
+        }
+      }
+      const checkPurgedPostStmt = auditProbe.prepare('SELECT id FROM posts WHERE id = ?');
+      for (const pid of expectedPurgedPostIds) {
+        if (checkPurgedPostStmt.get(pid)) {
+          throw new Error(`リストア後自己監査: 物理削除済み投稿 #${pid} が残存しています。`);
+        }
+      }
+      const checkPurgedThreadStmt = auditProbe.prepare('SELECT id FROM threads WHERE id = ?');
+      for (const tid of expectedPurgedThreadIds) {
+        if (checkPurgedThreadStmt.get(tid)) {
+          throw new Error(`リストア後自己監査: 物理削除済みスレッド #${tid} が残存しています。`);
+        }
+      }
+    } finally {
+      auditProbe.close();
+    }
+
     for (const attached of auditedDb.attachedVariants) {
       if (replayedAssetSet.has(attached.asset_id)) {
         throw new Error(`削除ジャーナル対象アセットがリストア後に再公開状態です: ${attached.asset_id}`);
@@ -997,27 +1529,33 @@ function restoreIntegratedBackup(options = {}) {
       }
     }
 
-    if (hadPrevDb && fs.existsSync(prevDbPath)) {
-      fs.rmSync(prevDbPath, { force: true });
-    }
+    // すべて成功した後にのみ元 DB 退避ファイル群・旧アセット退避を破棄
+    if (hadPrevDb && fs.existsSync(prevDbPath)) fs.rmSync(prevDbPath, { force: true });
+    if (hadPrevWal && fs.existsSync(prevWalPath)) fs.rmSync(prevWalPath, { force: true });
+    if (hadPrevShm && fs.existsSync(prevShmPath)) fs.rmSync(prevShmPath, { force: true });
     if (hadPrevAssets && fs.existsSync(prevAssetsDir)) {
       removeDirWithRetry(prevAssetsDir);
     }
 
     return {
       success: true,
+      isolatedRestore: isIsolatedRestore,
+      mediaEnv: expectedMediaEnv,
       restoredFrom: verified.bundleDir,
       destDbPath,
       destAssetsDir,
       manifestCreatedAt: manifest.created_at,
       journalEntriesReplayed: replayEntries.length,
       replayedAssetsCount: replayedAssetSet.size,
-      replayedDetachedCount,
+      replayedDetachedCount: replayedDetachedMedia,
+      replayedSoftDeletedPosts,
+      replayedPurgedPosts,
+      replayedPurgedThreads,
       gcDeletedCount: gcResult.deletedCount,
       remainingAttachedVariants: auditedDb.attachedVariants.length,
     };
   } catch (err) {
-    // 原子的ロールバック
+    // 原子的ロールバック（DB + WAL + SHM の 3 点を完全に復元する）
     try {
       if (assetsSwapped && fs.existsSync(destAssetsDir)) {
         removeDirWithRetry(destAssetsDir);
@@ -1029,11 +1567,21 @@ function restoreIntegratedBackup(options = {}) {
       // rollback best-effort
     }
     try {
-      if (dbSwapped && fs.existsSync(destDbPath)) {
-        fs.rmSync(destDbPath, { force: true });
+      if (dbSwapped) {
+        for (const candidate of [destDbPath, walPath, shmPath]) {
+          if (fs.existsSync(candidate)) {
+            fs.rmSync(candidate, { force: true });
+          }
+        }
       }
       if (hadPrevDb && !fs.existsSync(destDbPath) && fs.existsSync(prevDbPath)) {
         fs.renameSync(prevDbPath, destDbPath);
+      }
+      if (hadPrevWal && !fs.existsSync(walPath) && fs.existsSync(prevWalPath)) {
+        fs.renameSync(prevWalPath, walPath);
+      }
+      if (hadPrevShm && !fs.existsSync(shmPath) && fs.existsSync(prevShmPath)) {
+        fs.renameSync(prevShmPath, shmPath);
       }
     } catch {
       // rollback best-effort
@@ -1061,6 +1609,22 @@ function detectLiveSchemaVersion(rawSrcPath = process.env.DB_PATH || './data/boa
   }
 }
 
+function parseCliFlagValue(args, flagName) {
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === flagName) {
+      const val = args[i + 1];
+      if (!val || val.startsWith('-')) {
+        throw new Error(`${flagName} の後に値を指定してください。`);
+      }
+      return val;
+    }
+    if (args[i].startsWith(`${flagName}=`)) {
+      return args[i].slice(`${flagName}=`.length);
+    }
+  }
+  return undefined;
+}
+
 // スクリプト単体実行時のエントリーポイント
 function main() {
   const args = process.argv.slice(2);
@@ -1068,10 +1632,13 @@ function main() {
 
   try {
     if (subcommand === 'verify') {
-      const target = args[1] || path.join(resolveBackupBundleDir(), 'latest');
-      const res = verifyIntegratedBackupBundle(target);
+      const expectedEnv = parseCliFlagValue(args, '--expected-env') || process.env.MEDIA_ENV || undefined;
+      const targetArg = args[1] && !args[1].startsWith('-') ? args[1] : resolveBackupBundleDir();
+      const res = verifyIntegratedBackupBundle(targetArg, {
+        ...(expectedEnv ? { expectedMediaEnv: expectedEnv } : {}),
+      });
       console.log(
-        `[BACKUP] [VERIFY-OK] bundle=${res.bundleDir} schema=${res.manifest.schema_version} createdAt=${res.manifest.created_at} assets=${res.manifest.assets.length} journalEntries=${res.manifest.journal.entries_count}`
+        `[BACKUP] [VERIFY-OK] bundle=${res.bundleDir} env=${res.manifest.media_env} schema=${res.manifest.schema_version} createdAt=${res.manifest.created_at} assets=${res.manifest.assets.length} journalEntries=${res.manifest.journal.entries_count}`
       );
       return;
     }
@@ -1079,18 +1646,34 @@ function main() {
     if (subcommand === 'restore') {
       const target = args[1];
       if (!target || target.startsWith('-')) {
-        console.error('使い方: node src/backup.js restore <bundleDir> --force');
+        console.error(
+          '使い方: MEDIA_ENV=<prod|test|dev> node src/backup.js restore <bundleDir> --force [--expected-env <env>] [--journal <path>] [--isolated-dir <dir> --allow-incomplete-journal]'
+        );
         process.exitCode = 1;
         return;
       }
       if (!args.includes('--force')) {
-        console.error('[BACKUP] エラー: 本コマンドは本番DB・画像を上書きします。実行するには --force を付与してください。');
+        console.error('[BACKUP] エラー: 本コマンドは対象DB・画像を上書きします。実行するには --force を付与してください。');
         process.exitCode = 1;
         return;
       }
-      const res = restoreIntegratedBackup({ bundleDir: target });
+      const expectedEnv = parseCliFlagValue(args, '--expected-env') || process.env.MEDIA_ENV;
+      const journalFlag = parseCliFlagValue(args, '--journal');
+      const isolatedDir = parseCliFlagValue(args, '--isolated-dir');
+      const allowIncomplete = args.includes('--allow-incomplete-journal');
+
+      const res = restoreIntegratedBackup({
+        bundleDir: target,
+        expectedMediaEnv: expectedEnv,
+        ...(journalFlag ? { journalPath: journalFlag } : {}),
+        ...(isolatedDir ? { isolatedDir } : {}),
+        allowIncompleteJournal: allowIncomplete,
+      });
       console.log(
-        `[BACKUP] [RESTORE-OK] db=${res.destDbPath} assets=${res.destAssetsDir} manifestCreatedAt=${res.manifestCreatedAt} replayedEntries=${res.journalEntriesReplayed} replayedAssets=${res.replayedAssetsCount} gcDeleted=${res.gcDeletedCount} verifiedAttachedVariants=${res.remainingAttachedVariants}`
+        `[BACKUP] [RESTORE-OK] env=${res.mediaEnv} isolated=${res.isolatedRestore} db=${res.destDbPath} assets=${res.destAssetsDir} manifestCreatedAt=${res.manifestCreatedAt} replayedEntries=${res.journalEntriesReplayed} softDeletedPosts=${res.replayedSoftDeletedPosts} purgedPosts=${res.replayedPurgedPosts} purgedThreads=${res.replayedPurgedThreads} replayedAssets=${res.replayedAssetsCount} gcDeleted=${res.gcDeletedCount} verifiedAttachedVariants=${res.remainingAttachedVariants}`
+      );
+      console.log(
+        '[BACKUP] [MANUAL-CHECK-REQUIRED] サービス再開前に、バンドル時点以降の人手対応操作（アカウント削除・仮パスワードリセット・ロール変更・権限変更・直近の監査ログ）を運用手順書に従い手動照合・再適用してください。'
       );
       return;
     }
@@ -1107,7 +1690,7 @@ function main() {
     if (schemaVersion >= EXPECTED_SCHEMA_V5) {
       const res = runIntegratedBackup();
       console.log(
-        `[BACKUP] [SUCCESS] v5 統合バックアップが完了しました: ${res.bundleDir} (db=${res.manifest.db.size_bytes} bytes, assets=${res.manifest.assets.length}, journalEntries=${res.manifest.journal.entries_count})`
+        `[BACKUP] [SUCCESS] v5 統合バックアップが完了しました: ${res.bundleDir} (gen=${res.generationId}, env=${res.manifest.media_env}, db=${res.manifest.db.size_bytes} bytes, assets=${res.manifest.assets.length}, journalEntries=${res.manifest.journal.entries_count})`
       );
       return;
     }
@@ -1117,7 +1700,7 @@ function main() {
       `[BACKUP] [SUCCESS] SQLiteのオンラインバックアップが完了しました: ${res.destPath} (${res.sizeBytes} bytes)`
     );
   } catch (err) {
-    console.error(`[BACKUP] [ERROR] バックアップ処理が失敗しました: ${err.message}`);
+    console.error(`[BACKUP] [ERROR] バックアップ／復元処理が失敗しました: ${err.message}`);
     process.exitCode = 1;
   }
 }
@@ -1128,9 +1711,12 @@ if (require.main === module) {
 
 module.exports = {
   BUNDLE_FORMAT_V5,
+  BACKUP_POINTER_FORMAT_V1,
   EXPECTED_SCHEMA_V5,
   hashFileSha256,
   resolveBackupBundleDir,
+  resolveLatestBackupBundleDir,
+  recoverLatestValidGeneration,
   runBackup,
   verifyIntegratedBackupBundle,
   runIntegratedBackup,
