@@ -24,6 +24,10 @@ const {
   validateUserRole,
   validatePermissionRole,
   validateRolePermissionsPayload,
+  validateMediaAssetId,
+  validateMediaVariant,
+  validatePostAttachments,
+  hashUploaderIp,
   validateAuthRegisterInput,
   validateAuthLoginInput,
   validateChangePasswordInput,
@@ -31,6 +35,14 @@ const {
   generateVisitorId,
   extractClientIp,
 } = require('./validators');
+const { DEFAULT_MEDIA_QUOTAS } = require('./db');
+const { buildKeyPrefix, buildObjectKey } = require('./storage');
+const {
+  DEFAULT_MEDIA_CONFIG,
+  MediaQueueFullError,
+  MediaTimeoutError,
+  createImageQueue,
+} = require('./media');
 const {
   SESSION_TTL_SECONDS,
   MAX_SESSIONS_PER_USER,
@@ -70,7 +82,7 @@ function setSecurityHeaders(res) {
   res.setHeader('Referrer-Policy', 'same-origin');
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
   );
 }
 
@@ -159,6 +171,22 @@ function verifyJsonContentType(req) {
 function verifyMutatingRequestHeaders(req, options = {}) {
   verifyOriginAndSecFetch(req, options);
   verifyJsonContentType(req);
+}
+
+// 画像アップロード API 専用の許可 Content-Type（raw binary 1リクエスト=1ファイル）
+const ALLOWED_MEDIA_UPLOAD_CONTENT_TYPES = Object.freeze(['image/jpeg', 'image/png', 'image/webp']);
+
+function verifyMediaUploadContentType(req) {
+  const contentType = String(req.headers['content-type'] || '').toLowerCase();
+  const mediaType = contentType.split(';')[0].trim();
+  if (!ALLOWED_MEDIA_UPLOAD_CONTENT_TYPES.includes(mediaType)) {
+    throw new ValidationError(
+      '画像の Content-Type には image/jpeg、image/png、image/webp のいずれかを指定してください。',
+      415,
+      'UNSUPPORTED_MEDIA_TYPE'
+    );
+  }
+  return mediaType;
 }
 
 // ---------------------------------------------------------------------
@@ -275,6 +303,127 @@ function readJsonBody(req, maxBodyBytes) {
 }
 
 // ---------------------------------------------------------------------
+// 3b. 物理バイト上限・タイムアウト付きバイナリ受信関数（Content-Length非信頼）
+// chunked 転送や自己申告偽装に対しても実受信バイト積算で 5 MiB 超過瞬間に即 413 切断する。
+// ---------------------------------------------------------------------
+function readBinaryBody(req, { maxBytes, timeoutMs = 15_000 }) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
+    let timeoutTimer = null;
+
+    const cleanupTimer = () => {
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+    };
+
+    if (timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        chunks.length = 0;
+        req.destroy();
+        reject(
+          new ValidationError(
+            '画像データの受信がタイムアウトしました。通信環境を確認して再試行してください。',
+            408,
+            'UPLOAD_READ_TIMEOUT',
+            { receivedBytes: totalBytes }
+          )
+        );
+      }, timeoutMs);
+      if (typeof timeoutTimer.unref === 'function') {
+        timeoutTimer.unref();
+      }
+    }
+
+    req.on('data', (chunk) => {
+      if (settled) {
+        return;
+      }
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) {
+        settled = true;
+        chunks.length = 0;
+        cleanupTimer();
+        req.resume();
+        const destroyTimer = setTimeout(() => {
+          if (!req.complete && !req.destroyed) {
+            req.destroy();
+          }
+        }, 500);
+        if (typeof destroyTimer.unref === 'function') {
+          destroyTimer.unref();
+        }
+        req.once('end', () => clearTimeout(destroyTimer));
+        req.once('close', () => clearTimeout(destroyTimer));
+        reject(
+          new ValidationError(
+            `画像ファイルサイズが上限（${maxBytes} バイト）を超えています。`,
+            413,
+            'SOURCE_SIZE_EXCEEDED',
+            { receivedBytes: totalBytes, maxBytes }
+          )
+        );
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      cleanupTimer();
+      if (totalBytes === 0) {
+        reject(new ValidationError('画像データが空です。', 400, 'EMPTY_IMAGE_BODY'));
+        return;
+      }
+      resolve({
+        buffer: Buffer.concat(chunks, totalBytes),
+        receivedBytes: totalBytes,
+      });
+    });
+
+    req.on('aborted', () => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      cleanupTimer();
+      reject(
+        new ValidationError('画像データの送信が中断されました。', 499, 'UPLOAD_ABORTED', {
+          receivedBytes: totalBytes,
+        })
+      );
+    });
+
+    req.on('close', () => {
+      if (settled) return;
+      if (!req.complete) {
+        settled = true;
+        chunks.length = 0;
+        cleanupTimer();
+        reject(
+          new ValidationError('画像データの受信完了前に接続が閉じられました。', 499, 'UPLOAD_ABORTED', {
+            receivedBytes: totalBytes,
+          })
+        );
+      }
+    });
+
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      cleanupTimer();
+      reject(err);
+    });
+  });
+}
+
+// ---------------------------------------------------------------------
 // 5. アプリケーションサーバー生成ファクトリ関数
 // ---------------------------------------------------------------------
 function createApp(options = {}) {
@@ -298,6 +447,13 @@ function createApp(options = {}) {
     scryptQueue: customScryptQueue = null,
     scryptOptions = {},
     publicDir = DEFAULT_PUBLIC_DIR,
+    mediaStorage = null,
+    imageQueue: customImageQueue = null,
+    enableImageUpload = true,
+    mediaConfig = {},
+    mediaQuotas = {},
+    maxConcurrentMediaReceives = 2,
+    mediaReadTimeoutMs = 15_000,
     nowFn = () => new Date(),
     quiet = false,
   } = options;
@@ -312,6 +468,28 @@ function createApp(options = {}) {
   const allowDevInsecureCookie =
     devInsecureCookie === true || String(devInsecureCookie).toLowerCase() === 'true';
   const scryptQueue = customScryptQueue || createScryptQueue(scryptOptions);
+
+  const imageUploadEnabled =
+    enableImageUpload !== false && String(enableImageUpload).toLowerCase() !== 'false';
+  const effMediaConfig = {
+    ...DEFAULT_MEDIA_CONFIG,
+    ...(mediaConfig || {}),
+  };
+  const effMediaQuotas = {
+    ...DEFAULT_MEDIA_QUOTAS,
+    ...(mediaQuotas || {}),
+  };
+  const imageQueue = customImageQueue || (mediaStorage ? createImageQueue() : null);
+
+  let activeMediaReceives = 0;
+  const mediaMetrics = {
+    uploadSuccess: 0,
+    uploadFailed: 0,
+    uploadRejected413: 0,
+    uploadRejected429: 0,
+    uploadRejected503: 0,
+    mediaDelivered: 0,
+  };
 
   const postLimiter = createWindowLimiter({
     windowMs: rateLimitWindowMs,
@@ -657,7 +835,18 @@ function createApp(options = {}) {
           }
         }
         const initialThread = targetThreadId !== null ? db.getThreadDetail(targetThreadId) : null;
-        sendJson(res, 200, { user, permissions, categories, initialThread }, extraHeaders);
+        sendJson(
+          res,
+          200,
+          {
+            user,
+            permissions,
+            features: { imageUploadEnabled },
+            categories,
+            initialThread,
+          },
+          extraHeaders
+        );
         return;
       }
 
@@ -702,10 +891,15 @@ function createApp(options = {}) {
         const user = sess.status === 'valid' ? sess.auth.user : null;
         const permissions = db.getEffectivePermissionsForRole(user ? user.role : 'guest');
         if (sess.status === 'invalid') {
-          sendJson(res, 200, { user: null, permissions }, buildClearCookieHeaders());
+          sendJson(
+            res,
+            200,
+            { user: null, permissions, features: { imageUploadEnabled } },
+            buildClearCookieHeaders()
+          );
           return;
         }
-        sendJson(res, 200, { user, permissions });
+        sendJson(res, 200, { user, permissions, features: { imageUploadEnabled } });
         return;
       }
 
@@ -990,6 +1184,434 @@ function createApp(options = {}) {
         return;
       }
 
+      // [POST] 画像アップロード（会員限定・raw binary・事前予約＋キュー＋3時点権限①②）
+      if (pathname === '/api/media/upload') {
+        if (req.method !== 'POST') {
+          sendJson(res, 405, { error: '画像アップロードには POST メソッドを使用してください。' }, { Allow: 'POST' });
+          return;
+        }
+
+        if (!imageUploadEnabled) {
+          mediaMetrics.uploadRejected503 += 1;
+          sendJson(
+            res,
+            503,
+            {
+              error: '現在、画像アップロード機能を一時停止しています。文字のみの投稿は引き続き利用できます。',
+              code: 'IMAGE_UPLOAD_DISABLED',
+            },
+            { 'Retry-After': '60' }
+          );
+          return;
+        }
+
+        if (!mediaStorage || !imageQueue) {
+          mediaMetrics.uploadRejected503 += 1;
+          sendJson(res, 503, {
+            error: '現在、画像ストレージ設定が有効化されていないため画像をアップロードできません。',
+            code: 'MEDIA_STORAGE_UNAVAILABLE',
+          });
+          return;
+        }
+
+        // CSRF（Origin必須）および画像 Content-Type の分離検査（R3）
+        verifyOriginAndSecFetch(req, {
+          requireOrigin: true,
+          allowedOrigin: configuredAllowedOrigin,
+          trustProxy,
+        });
+        verifyMediaUploadContentType(req);
+
+        // 時点①: 会員セッション・仮パスワード・upload_image 権限確認
+        const nowDate = nowFn();
+        const nowIso = nowDate.toISOString();
+        const sess = resolveRequestSession(req, nowIso);
+        if (sess.status === 'invalid') {
+          sendJson(
+            res,
+            401,
+            { error: 'ログインの有効期限が切れています。再ログインしてください。', code: 'SESSION_EXPIRED' },
+            buildClearCookieHeaders()
+          );
+          return;
+        }
+        if (sess.status !== 'valid') {
+          sendJson(res, 401, {
+            error: '画像のアップロードには会員ログインが必要です。',
+            code: 'UNAUTHORIZED',
+          });
+          return;
+        }
+        if (sess.auth.user.mustChangePassword) {
+          sendJson(res, 403, {
+            error: '仮パスワードを変更するまで画像はアップロードできません。',
+            code: 'PASSWORD_CHANGE_REQUIRED',
+          });
+          return;
+        }
+        const uploaderPerms = db.getEffectivePermissionsForRole(sess.auth.user.role);
+        if (!uploaderPerms.upload_image) {
+          sendJson(res, 403, {
+            error: '現在、画像アップロード権限が停止されているため利用できません。',
+            code: 'PERMISSION_DENIED',
+          });
+          return;
+        }
+
+        // Content-Length 事前超過（枠消費前）と 0 バイト即遮断
+        const rawContentLength = req.headers['content-length'];
+        let parsedContentLength = null;
+        if (rawContentLength !== undefined) {
+          const clTrim = String(rawContentLength).trim();
+          if (/^\d+$/.test(clTrim)) {
+            const clNum = Number(clTrim);
+            if (Number.isSafeInteger(clNum)) {
+              parsedContentLength = clNum;
+            }
+          }
+        }
+        if (parsedContentLength !== null && parsedContentLength > effMediaConfig.maxSourceBytes) {
+          mediaMetrics.uploadRejected413 += 1;
+          throw new ValidationError(
+            `画像ファイルサイズが上限（${effMediaConfig.maxSourceBytes} バイト）を超えています。`,
+            413,
+            'SOURCE_SIZE_EXCEEDED',
+            { contentLength: parsedContentLength, maxBytes: effMediaConfig.maxSourceBytes }
+          );
+        }
+        if (parsedContentLength === 0) {
+          throw new ValidationError('画像データが空です。', 400, 'EMPTY_IMAGE_BODY');
+        }
+
+        // 同時受信枠・ディスク空き容量ガード
+        if (activeMediaReceives >= maxConcurrentMediaReceives) {
+          mediaMetrics.uploadRejected503 += 1;
+          sendJson(
+            res,
+            503,
+            {
+              error: '現在画像アップロード受信が混み合っています。少し待ってから再試行してください。',
+              code: 'MEDIA_UPLOAD_BUSY',
+            },
+            { 'Retry-After': '3' }
+          );
+          return;
+        }
+
+        const diskHealth = mediaStorage.measureDiskHealth();
+        if (diskHealth.freeBytes !== null && diskHealth.freeBytes < effMediaConfig.minFreeDiskBytes) {
+          mediaMetrics.uploadRejected503 += 1;
+          sendJson(
+            res,
+            503,
+            {
+              error: '現在サーバーの空き容量不足のため画像アップロードを一時停止しています。',
+              code: 'MEDIA_DISK_LOW',
+            },
+            { 'Retry-After': '60' }
+          );
+          return;
+        }
+
+        const clientIp = extractClientIp(req, { trustProxy });
+        const assetId = crypto.randomBytes(12).toString('hex');
+        const keyPrefix = buildKeyPrefix({
+          envName: mediaStorage.envName,
+          kind: 'post',
+          now: nowDate,
+        });
+        const uploaderIpHash = hashUploaderIp({ ip: clientIp, secret: validIdSecret });
+        const dbStats = db.getMediaStats();
+        const extraDiskUsedBytes = Math.max(
+          diskHealth.tmpBytes,
+          Math.max(0, diskHealth.assetsDirBytes - dbStats.storedBytes)
+        );
+        const reservedSourceBytes =
+          parsedContentLength !== null && parsedContentLength > 0
+            ? Math.min(effMediaConfig.maxSourceBytes, parsedContentLength)
+            : effMediaConfig.maxSourceBytes;
+
+        try {
+          db.reserveMediaUpload({
+            assetId,
+            kind: 'post',
+            storage: 'local',
+            keyPrefix,
+            uploaderUserId: sess.auth.user.id,
+            uploaderIpHash,
+            sessionTokenHash: sess.tokenHash,
+            expectedAuthVersion: sess.auth.authVersion,
+            reservedSourceBytes,
+            reservedStoredBytes: effMediaConfig.maxStoredBytesPerAsset,
+            extraDiskUsedBytes,
+            quotas: effMediaQuotas,
+            nowIso,
+          });
+        } catch (reserveErr) {
+          if (reserveErr?.statusCode === 429) {
+            mediaMetrics.uploadRejected429 += 1;
+          } else if (reserveErr?.statusCode === 503) {
+            mediaMetrics.uploadRejected503 += 1;
+          }
+          throw reserveErr;
+        }
+
+        // トランザクション外でバイナリ実受信 → sharp変換 → 決定的キー書込 → 時点②確定
+        let receivedBytes = 0;
+        const writtenKeys = [];
+        try {
+          let binary;
+          activeMediaReceives += 1;
+          try {
+            binary = await readBinaryBody(req, {
+              maxBytes: effMediaConfig.maxSourceBytes,
+              timeoutMs: mediaReadTimeoutMs,
+            });
+          } finally {
+            activeMediaReceives -= 1;
+          }
+          receivedBytes = binary.receivedBytes;
+
+          const converted = await imageQueue.processImage(binary.buffer, {
+            maxSourceBytes: effMediaConfig.maxSourceBytes,
+            maxStoredBytesPerAsset: effMediaConfig.maxStoredBytesPerAsset,
+            limitInputPixels: effMediaConfig.limitInputPixels,
+            variants: effMediaConfig.variants,
+            qualityFallbackSteps: effMediaConfig.qualityFallbackSteps,
+          });
+
+          const storedVariants = [];
+          for (const variantName of ['sm', 'md']) {
+            const vData = converted.variants[variantName];
+            const objectKey = buildObjectKey({
+              keyPrefix,
+              assetId,
+              variant: variantName,
+              ext: 'webp',
+            });
+            const putRes = mediaStorage.putBuffer(objectKey, vData.buffer);
+            writtenKeys.push(putRes.objectKey);
+            storedVariants.push({
+              variant: variantName,
+              objectKey: putRes.objectKey,
+              mimeType: vData.mimeType,
+              bytes: putRes.bytes,
+              width: vData.width,
+              height: vData.height,
+              sha256: putRes.sha256,
+            });
+          }
+
+          const confirmIso = nowFn().toISOString();
+          const fin = db.finalizeMediaUploadToPending({
+            assetId,
+            uploaderUserId: sess.auth.user.id,
+            sessionTokenHash: sess.tokenHash,
+            expectedAuthVersion: sess.auth.authVersion,
+            sourceBytes: receivedBytes,
+            variants: storedVariants,
+            pendingTtlSeconds: effMediaQuotas.pendingTtlSeconds,
+            nowIso: confirmIso,
+          });
+
+          if (!fin.finalized) {
+            try {
+              mediaStorage.deleteAssetFiles({
+                keyPrefix,
+                assetId,
+                knownKeys: writtenKeys,
+                respectBackupLock: true,
+              });
+            } catch {
+              // 物理削除がロック中・失敗しても DB は deleting のため GC が回収する
+            }
+
+            if (fin.reason === 'PERMISSION_OR_SESSION_REVOKED') {
+              const curAuth = db.getSessionAuthByTokenHash(sess.tokenHash, confirmIso);
+              mediaMetrics.uploadFailed += 1;
+              if (
+                !curAuth ||
+                curAuth.authVersion !== sess.auth.authVersion ||
+                curAuth.user.id !== sess.auth.user.id
+              ) {
+                sendJson(
+                  res,
+                  401,
+                  { error: 'ログインの有効期限が切れています。再ログインしてください。', code: 'SESSION_EXPIRED' },
+                  buildClearCookieHeaders()
+                );
+                return;
+              }
+              if (curAuth.user.mustChangePassword) {
+                sendJson(res, 403, {
+                  error: '仮パスワードを変更するまで画像アップロードはできません。',
+                  code: 'PASSWORD_CHANGE_REQUIRED',
+                });
+                return;
+              }
+              sendJson(res, 403, {
+                error: 'アップロード処理中に画像投稿権限が停止されました。',
+                code: 'PERMISSION_DENIED',
+              });
+              return;
+            }
+
+            if (fin.reason === 'OUTPUT_EXCEEDS_RESERVED_LIMIT') {
+              mediaMetrics.uploadRejected413 += 1;
+              sendJson(res, 413, {
+                error: '変換後の画像合計サイズが上限を超えたため保存できません。',
+                code: 'OUTPUT_SIZE_EXCEEDED',
+              });
+              return;
+            }
+
+            mediaMetrics.uploadFailed += 1;
+            sendJson(res, 408, {
+              error: 'アップロード予約の有効期限が切れたか確定できませんでした。再試行してください。',
+              code: 'UPLOAD_RESERVATION_EXPIRED',
+            });
+            return;
+          }
+
+          mediaMetrics.uploadSuccess += 1;
+          const responseVariants = {};
+          for (const v of fin.variants) {
+            responseVariants[v.variant] = {
+              width: Number(v.width),
+              height: Number(v.height),
+              bytes: Number(v.bytes),
+              mime_type: v.mime_type,
+            };
+          }
+          sendJson(res, 201, {
+            asset_id: fin.asset.id,
+            status: fin.asset.status,
+            expires_at: fin.asset.expires_at,
+            variants: responseVariants,
+          });
+          return;
+        } catch (uploadErr) {
+          const errIso = nowFn().toISOString();
+          const actualReceived =
+            receivedBytes || Number(uploadErr?.details?.receivedBytes || 0);
+          const errCode =
+            uploadErr?.code ||
+            (uploadErr?.statusCode ? `HTTP_${uploadErr.statusCode}` : 'UPLOAD_FAILED');
+          db.failMediaUploadToDeleting({
+            assetId,
+            sourceBytes: actualReceived,
+            errorCode: errCode,
+            nowIso: errIso,
+          });
+          if (writtenKeys.length > 0) {
+            try {
+              mediaStorage.deleteAssetFiles({
+                keyPrefix,
+                assetId,
+                knownKeys: writtenKeys,
+                respectBackupLock: true,
+              });
+            } catch {
+              // GC回収へ委ねる
+            }
+          }
+          if (uploadErr instanceof MediaQueueFullError || uploadErr?.statusCode === 503) {
+            mediaMetrics.uploadRejected503 += 1;
+          } else if (uploadErr?.statusCode === 413) {
+            mediaMetrics.uploadRejected413 += 1;
+          } else {
+            mediaMetrics.uploadFailed += 1;
+          }
+          throw uploadErr;
+        }
+      }
+
+      // [GET / HEAD] 同一オリジン認可付き閉域画像配信（no-store・公開中attachedのみ許可）
+      const mediaServeMatch = pathname.match(/^\/api\/media\/([^/]+)\/([^/]+)$/);
+      if (mediaServeMatch) {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          sendJson(res, 405, { error: 'Method Not Allowed' }, { Allow: 'GET, HEAD' });
+          return;
+        }
+        let rawAssetId;
+        let rawVariant;
+        try {
+          rawAssetId = decodeURIComponent(mediaServeMatch[1]);
+          rawVariant = decodeURIComponent(mediaServeMatch[2]);
+        } catch {
+          sendJson(res, 400, { error: '画像URLの形式が不正です。', code: 'INVALID_MEDIA_ID' });
+          return;
+        }
+        const assetId = validateMediaAssetId(rawAssetId);
+        const variant = validateMediaVariant(rawVariant);
+
+        if (!mediaStorage) {
+          sendJson(res, 503, {
+            error: '現在画像ストレージ設定が無効化されています。',
+            code: 'MEDIA_STORAGE_UNAVAILABLE',
+          });
+          return;
+        }
+
+        const item = db.getDeliverableMediaVariant({ assetId, variant });
+        if (!item || item.storage !== 'local') {
+          sendJson(res, 404, {
+            error: '指定された画像は見つからないか、公開されていません。',
+            code: 'MEDIA_NOT_FOUND',
+          });
+          return;
+        }
+
+        let objStat;
+        try {
+          objStat = mediaStorage.statObject(item.objectKey);
+        } catch {
+          sendJson(res, 404, {
+            error: '指定された画像は見つからないか、公開されていません。',
+            code: 'MEDIA_NOT_FOUND',
+          });
+          return;
+        }
+
+        mediaMetrics.mediaDelivered += 1;
+        setSecurityHeaders(res);
+        res.writeHead(200, {
+          'Content-Type': item.mimeType,
+          'Content-Length': objStat.bytes,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+          'Referrer-Policy': 'same-origin',
+          'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+          'Content-Disposition': 'inline',
+        });
+        if (req.method === 'HEAD') {
+          res.end();
+          return;
+        }
+
+        const stream = mediaStorage.createReadStream(item.objectKey);
+        const destroyStream = () => {
+          if (!stream.destroyed) {
+            stream.destroy();
+          }
+        };
+        res.on('close', destroyStream);
+        stream.on('end', () => {
+          res.removeListener('close', destroyStream);
+        });
+        stream.on('error', () => {
+          res.removeListener('close', destroyStream);
+          if (!res.headersSent) {
+            sendJson(res, 500, { error: '画像の読み込みに失敗しました。' });
+          } else {
+            res.destroy();
+          }
+        });
+        stream.pipe(res);
+        return;
+      }
+
       // [POST] 新規投稿・ツリー返信の登録
       if (pathname === '/api/posts') {
         if (req.method !== 'POST') {
@@ -1109,6 +1731,33 @@ function createApp(options = {}) {
 
         const isMemberPost = sess.status === 'valid';
         const validInput = validatePostInput(rawBody, { ignoreAuthorName: isMemberPost });
+        const validAttachments = validatePostAttachments(bodyObj ? bodyObj.attachments : undefined);
+
+        // Step 3: 画像添付あり時は単独キルスイッチ＋会員＋upload_image権限を再確認（部分OFF時は文字投稿のみ可）
+        if (validAttachments.length > 0) {
+          if (!imageUploadEnabled) {
+            sendJson(
+              res,
+              503,
+              {
+                error: '現在、画像添付機能を一時停止しています。画像を外して文字のみの投稿をお試しください。',
+                code: 'IMAGE_UPLOAD_DISABLED',
+              },
+              { 'Retry-After': '60' }
+            );
+            return;
+          }
+          if (!isMemberPost || !effectivePerms.upload_image) {
+            sendJson(res, 403, {
+              error: !isMemberPost
+                ? '画像を添付して投稿するには会員ログインが必要です。'
+                : '現在、画像アップロード権限が停止されているため画像を添付できません。',
+              code: 'PERMISSION_DENIED',
+            });
+            return;
+          }
+        }
+
         const visitorId = generateVisitorId({
           ip: clientIp,
           secret: validIdSecret,
@@ -1123,6 +1772,8 @@ function createApp(options = {}) {
           content: validInput.content,
           createdBy: isMemberPost ? sess.auth.user.id : null,
           enforceRole: effectiveRole,
+          attachments: bodyObj ? bodyObj.attachments : [],
+          nowIso: actionNowIso,
         });
 
         sendJson(res, 201, { post: createdPost });
@@ -1573,7 +2224,22 @@ function createApp(options = {}) {
       serveStatic(req, res, pathname);
     } catch (err) {
       if (err instanceof ValidationError) {
-        const extra = err.statusCode === 413 ? { Connection: 'close' } : {};
+        if (err.statusCode === 499) {
+          if (!res.headersSent) {
+            res.end();
+          }
+          return;
+        }
+        const extra = {};
+        if (err.statusCode === 413) {
+          extra.Connection = 'close';
+        }
+        if (
+          (err.statusCode === 429 || err.statusCode === 503) &&
+          Number.isFinite(Number(err.details?.retryAfterSeconds))
+        ) {
+          extra['Retry-After'] = String(Math.max(1, Math.ceil(Number(err.details.retryAfterSeconds))));
+        }
         const errorBody = { error: err.message };
         if (err.code) errorBody.code = err.code;
         if (err.details) errorBody.details = err.details;
@@ -1581,6 +2247,15 @@ function createApp(options = {}) {
       } else if (err instanceof AuthQueueFullError) {
         authMetrics.queueRejected503 += 1;
         sendJson(res, 503, { error: err.message }, { 'Retry-After': '2' });
+      } else if (err instanceof MediaQueueFullError) {
+        sendJson(
+          res,
+          503,
+          { error: err.message, code: err.code },
+          { 'Retry-After': String(err.retryAfterSeconds || 5) }
+        );
+      } else if (err instanceof MediaTimeoutError) {
+        sendJson(res, 504, { error: err.message, code: err.code });
       } else {
         if (!quiet) {
           console.error('[ERROR] リクエスト処理中に予期せぬ例外が発生しました:', err?.message || 'unknown error');
@@ -1606,6 +2281,13 @@ function createApp(options = {}) {
   server.getAuthMetrics = () => ({
     ...authMetrics,
     scryptQueue: scryptQueue.getStats(),
+  });
+
+  server.getMediaMetrics = () => ({
+    ...mediaMetrics,
+    activeMediaReceives,
+    imageUploadEnabled,
+    imageQueue: imageQueue ? imageQueue.getStats() : null,
   });
 
   return server;

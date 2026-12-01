@@ -15,6 +15,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { PROJECT_ROOT, createBoardDb, resolveProjectDbPath } = require('./src/db');
 const { DEFAULT_PUBLIC_DIR, createApp } = require('./src/app');
+const { resolveAssetsDir, createLocalStorageAdapter } = require('./src/storage');
+const { DEFAULT_MEDIA_CONFIG, createImageQueue, runMediaGc } = require('./src/media');
 const { validateIdSecret } = require('./src/validators');
 const { version: APP_VERSION } = require('./package.json');
 
@@ -56,10 +58,20 @@ function startServer() {
     String(process.env.DEV_INSECURE_COOKIE || 'false').toLowerCase() === 'true';
   const dbPath = resolveProjectDbPath(process.env.DB_PATH || './data/board.db');
   const publicDir = resolvePublicDir(process.env.PUBLIC_DIR);
+  const assetsDir = resolveAssetsDir(process.env.ASSETS_DIR || './data/assets');
+  const mediaEnv = (process.env.MEDIA_ENV || 'dev').trim();
+  const enableImageUpload = String(process.env.ENABLE_IMAGE_UPLOAD || 'true').toLowerCase() !== 'false';
+  const rawGcInterval = process.env.MEDIA_GC_INTERVAL_MS ?? '300000';
+  const gcIntervalMs = Number(rawGcInterval);
+  if (!Number.isInteger(gcIntervalMs) || gcIntervalMs < 0) {
+    throw new Error(`環境変数 MEDIA_GC_INTERVAL_MS の値が不正です: ${rawGcInterval}`);
+  }
 
-  // 2. 実データベースの初期化と PRAGMA 状態の検証
+  // 2. 実データベース・画像ストレージ・変換キューの初期化と PRAGMA 状態の検証
   const db = createBoardDb({ dbPath });
   const dbStatus = db.getStatus();
+  const mediaStorage = createLocalStorageAdapter({ rootDir: assetsDir, envName: mediaEnv });
+  const imageQueue = createImageQueue();
 
   // 3. アプリケーションの組立て
   const server = createApp({
@@ -70,7 +82,25 @@ function startServer() {
     allowSignup,
     devInsecureCookie,
     publicDir,
+    mediaStorage,
+    imageQueue,
+    enableImageUpload,
   });
+
+  // 3b. 期限切れ・削除待ち画像の定期回収ワーカー (GC)
+  let gcTimer = null;
+  if (gcIntervalMs > 0) {
+    gcTimer = setInterval(() => {
+      try {
+        runMediaGc({ db, storage: mediaStorage });
+      } catch (gcErr) {
+        console.warn('[WARN] 画像GC実行中にエラーが発生しました:', gcErr?.message || 'unknown error');
+      }
+    }, gcIntervalMs);
+    if (typeof gcTimer.unref === 'function') {
+      gcTimer.unref();
+    }
+  }
 
   // 4. ポート待受の開始と観測ログ出力
   server.listen(port, host, () => {
@@ -90,6 +120,9 @@ function startServer() {
           .join(', ')}`
       );
     }
+    console.log(
+      `[STARTUP] 画像投稿     : enabled=${enableImageUpload}, env=${mediaStorage.envName}, assetsDir=${mediaStorage.rootDir}, limitInputPixels=${DEFAULT_MEDIA_CONFIG.limitInputPixels}, sharpCache=${DEFAULT_MEDIA_CONFIG.sharpCache === false ? 'off' : 'on'}`
+    );
     console.log(`[STARTUP] プロキシ信頼 : trustProxy=${trustProxy}`);
     console.log(
       `[STARTUP] 認証構成     : allowSignup=${allowSignup}, cookieMode=${devInsecureCookie ? 'DEV HTTP' : 'HTTPS __Host-'}, allowedOrigin=${allowedOrigin ? allowedOrigin.trim() : '(Host自動)'}`
@@ -102,6 +135,10 @@ function startServer() {
   function shutdown(signal) {
     if (shuttingDown) return;
     shuttingDown = true;
+    if (gcTimer) {
+      clearInterval(gcTimer);
+      gcTimer = null;
+    }
     console.log(`\n[SHUTDOWN] ${signal} を受信しました。サーバーを安全に停止します...`);
     server.close(() => {
       try {
