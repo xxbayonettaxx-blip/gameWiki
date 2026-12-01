@@ -491,7 +491,69 @@ function createApp(options = {}) {
     uploadRejected429: 0,
     uploadRejected503: 0,
     mediaDelivered: 0,
+    journalWriteErrors: 0,
   };
+
+  function appendMediaDeleteJournalSafely({
+    action,
+    deletedAt,
+    threadId = null,
+    postIds = [],
+    detachedMedia = [],
+  }) {
+    if (!mediaJournal || !Array.isArray(detachedMedia) || detachedMedia.length === 0) {
+      return;
+    }
+    try {
+      mediaJournal.appendEntry({
+        action,
+        deletedAt,
+        threadId,
+        postIds,
+        assets: detachedMedia.map((m) => m.assetId),
+      });
+    } catch (journalErr) {
+      mediaMetrics.journalWriteErrors += 1;
+      console.error(
+        `[CRITICAL] [MEDIA_JOURNAL_FAIL] action=${action} err=${journalErr?.message || 'unknown'}`
+      );
+    }
+  }
+
+  function cleanupOrRequeueWrittenFiles({ assetId, keyPrefix, knownKeys, reason, nowIso }) {
+    if (!Array.isArray(knownKeys) || knownKeys.length === 0 || !mediaStorage) {
+      return;
+    }
+    let needsRequeue = false;
+    try {
+      const parsedNowMs = Date.parse(nowIso);
+      const delRes = mediaStorage.deleteAssetFiles({
+        keyPrefix,
+        assetId,
+        knownKeys,
+        respectBackupLock: true,
+        ...(Number.isFinite(parsedNowMs) ? { nowMs: parsedNowMs } : {}),
+      });
+      if (delRes && delRes.deferredByBackupLock) {
+        needsRequeue = true;
+      }
+    } catch {
+      needsRequeue = true;
+    }
+    if (needsRequeue) {
+      try {
+        db.requeueMediaAssetForDeletion({
+          assetId,
+          errorCode: reason,
+          nowIso,
+        });
+      } catch (requeueErr) {
+        console.error(
+          `[CRITICAL] [MEDIA_REQUEUE_FAIL] assetId=${assetId} reason=${reason} err=${requeueErr?.message || 'unknown'}`
+        );
+      }
+    }
+  }
 
   const postLimiter = createWindowLimiter({
     windowMs: rateLimitWindowMs,
@@ -1382,6 +1444,30 @@ function createApp(options = {}) {
             qualityFallbackSteps: effMediaConfig.qualityFallbackSteps,
           });
 
+          const preWriteIso = nowFn().toISOString();
+          const preWriteAsset = db.getMediaAssetById(assetId);
+          if (
+            !preWriteAsset ||
+            preWriteAsset.status !== 'processing' ||
+            !preWriteAsset.expires_at ||
+            String(preWriteAsset.expires_at) <= preWriteIso
+          ) {
+            if (preWriteAsset && preWriteAsset.status === 'processing') {
+              db.failMediaUploadToDeleting({
+                assetId,
+                sourceBytes: receivedBytes,
+                errorCode: 'PROCESSING_EXPIRED',
+                nowIso: preWriteIso,
+              });
+            }
+            mediaMetrics.uploadFailed += 1;
+            sendJson(res, 408, {
+              error: 'アップロード予約の有効期限が切れたか確定できませんでした。再試行してください。',
+              code: 'UPLOAD_RESERVATION_EXPIRED',
+            });
+            return;
+          }
+
           const storedVariants = [];
           for (const variantName of ['sm', 'md']) {
             const vData = converted.variants[variantName];
@@ -1417,16 +1503,13 @@ function createApp(options = {}) {
           });
 
           if (!fin.finalized) {
-            try {
-              mediaStorage.deleteAssetFiles({
-                keyPrefix,
-                assetId,
-                knownKeys: writtenKeys,
-                respectBackupLock: true,
-              });
-            } catch {
-              // 物理削除がロック中・失敗しても DB は deleting のため GC が回収する
-            }
+            cleanupOrRequeueWrittenFiles({
+              assetId,
+              keyPrefix,
+              knownKeys: writtenKeys,
+              reason: 'DEFERRED_LATE_CLEANUP',
+              nowIso: confirmIso,
+            });
 
             if (fin.reason === 'PERMISSION_OR_SESSION_REVOKED') {
               const curAuth = db.getSessionAuthByTokenHash(sess.tokenHash, confirmIso);
@@ -1505,18 +1588,13 @@ function createApp(options = {}) {
             errorCode: errCode,
             nowIso: errIso,
           });
-          if (writtenKeys.length > 0) {
-            try {
-              mediaStorage.deleteAssetFiles({
-                keyPrefix,
-                assetId,
-                knownKeys: writtenKeys,
-                respectBackupLock: true,
-              });
-            } catch {
-              // GC回収へ委ねる
-            }
-          }
+          cleanupOrRequeueWrittenFiles({
+            assetId,
+            keyPrefix,
+            knownKeys: writtenKeys,
+            reason: 'DEFERRED_ERROR_CLEANUP',
+            nowIso: errIso,
+          });
           if (uploadErr instanceof MediaQueueFullError || uploadErr?.statusCode === 503) {
             mediaMetrics.uploadRejected503 += 1;
           } else if (uploadErr?.statusCode === 413) {
@@ -1564,9 +1642,16 @@ function createApp(options = {}) {
           return;
         }
 
-        let objStat;
+        let objBytes;
+        let stream = null;
         try {
-          objStat = mediaStorage.statObject(item.objectKey);
+          if (req.method === 'HEAD') {
+            objBytes = mediaStorage.statObject(item.objectKey).bytes;
+          } else {
+            const opened = mediaStorage.openReadStreamWithStat(item.objectKey);
+            objBytes = opened.bytes;
+            stream = opened.stream;
+          }
         } catch {
           sendJson(res, 404, {
             error: '指定された画像は見つからないか、公開されていません。',
@@ -1579,7 +1664,7 @@ function createApp(options = {}) {
         setSecurityHeaders(res);
         res.writeHead(200, {
           'Content-Type': item.mimeType,
-          'Content-Length': objStat.bytes,
+          'Content-Length': objBytes,
           'Cache-Control': 'no-store',
           'X-Content-Type-Options': 'nosniff',
           'X-Frame-Options': 'DENY',
@@ -1591,8 +1676,6 @@ function createApp(options = {}) {
           res.end();
           return;
         }
-
-        const stream = mediaStorage.createReadStream(item.objectKey);
         const destroyStream = () => {
           if (!stream.destroyed) {
             stream.destroy();
@@ -1766,17 +1849,38 @@ function createApp(options = {}) {
           now: actionNowDate,
         });
 
-        const createdPost = db.createPost({
-          threadId: validInput.threadId,
-          parentId: validInput.parentId,
-          authorName: isMemberPost ? sess.auth.user.username : validInput.authorName,
-          visitorId,
-          content: validInput.content,
-          createdBy: isMemberPost ? sess.auth.user.id : null,
-          enforceRole: effectiveRole,
-          attachments: bodyObj ? bodyObj.attachments : [],
-          nowIso: actionNowIso,
-        });
+        let createdPost;
+        try {
+          createdPost = db.createPost({
+            threadId: validInput.threadId,
+            parentId: validInput.parentId,
+            authorName: isMemberPost ? sess.auth.user.username : validInput.authorName,
+            visitorId,
+            content: validInput.content,
+            createdBy: isMemberPost ? sess.auth.user.id : null,
+            enforceRole: effectiveRole,
+            sessionTokenHash: isMemberPost ? sess.tokenHash : null,
+            expectedAuthVersion: isMemberPost ? sess.auth.authVersion : undefined,
+            attachments: bodyObj ? bodyObj.attachments : [],
+            nowIso: actionNowIso,
+          });
+        } catch (createErr) {
+          if (
+            isMemberPost &&
+            createErr instanceof ValidationError &&
+            createErr.statusCode === 401 &&
+            createErr.code === 'SESSION_EXPIRED'
+          ) {
+            sendJson(
+              res,
+              401,
+              { error: createErr.message, code: createErr.code },
+              buildClearCookieHeaders()
+            );
+            return;
+          }
+          throw createErr;
+        }
 
         sendJson(res, 201, { post: createdPost });
         return;
@@ -1910,19 +2014,13 @@ function createApp(options = {}) {
           return;
         }
         if (!result.alreadyDeleted && Array.isArray(result.detachedMedia) && result.detachedMedia.length > 0) {
-          if (mediaJournal) {
-            try {
-              mediaJournal.appendEntry({
-                action: 'admin_delete_post',
-                deletedAt: nowIso,
-                threadId: null,
-                postIds: [postId],
-                assets: result.detachedMedia.map((m) => m.assetId),
-              });
-            } catch (journalErr) {
-              console.error(`[MEDIA] 削除ジャーナル追記エラー: ${journalErr.message}`);
-            }
-          }
+          appendMediaDeleteJournalSafely({
+            action: 'admin_delete_post',
+            deletedAt: nowIso,
+            threadId: null,
+            postIds: [postId],
+            detachedMedia: result.detachedMedia,
+          });
           if (mediaStorage) {
             try {
               await runMediaGc({ db, storage: mediaStorage, nowIso });
@@ -2117,19 +2215,13 @@ function createApp(options = {}) {
           return;
         }
         if (Array.isArray(result.detachedMedia) && result.detachedMedia.length > 0) {
-          if (mediaJournal) {
-            try {
-              mediaJournal.appendEntry({
-                action: 'admin_purge_thread',
-                deletedAt: nowIso,
-                threadId,
-                postIds: result.deletedPostIds || [],
-                assets: result.detachedMedia.map((m) => m.assetId),
-              });
-            } catch (journalErr) {
-              console.error(`[MEDIA] スレッド物理削除ジャーナル追記エラー: ${journalErr.message}`);
-            }
-          }
+          appendMediaDeleteJournalSafely({
+            action: 'admin_purge_thread',
+            deletedAt: nowIso,
+            threadId,
+            postIds: result.deletedPostIds || [],
+            detachedMedia: result.detachedMedia,
+          });
           if (mediaStorage) {
             try {
               await runMediaGc({ db, storage: mediaStorage, nowIso });

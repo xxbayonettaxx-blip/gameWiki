@@ -105,6 +105,9 @@ function vacuumSqliteConnectionToFile(sqlite, destinationPath, options = {}) {
 
   try {
     sqlite.exec(`VACUUM INTO '${escapedTmp}';`);
+    if (process.platform !== 'win32') {
+      fs.chmodSync(tmpDest, 0o600);
+    }
 
     // 生成された新世代バックアップの整合性と代表テーブルの読取可能性を検証してから切り替える
     const checkDb = new DatabaseSync(tmpDest, { readOnly: true });
@@ -863,6 +866,19 @@ function createBoardDb(options = {}) {
           AND status IN ('processing', 'pending', 'attached')
       `),
 
+      requeueMediaAssetForDeletion: sqlite.prepare(`
+        UPDATE media_assets
+        SET status = 'deleting',
+            reserved_source_bytes = 0,
+            reserved_stored_bytes = 0,
+            error_code = ?,
+            next_retry_at = ?,
+            expires_at = NULL,
+            updated_at = ?
+        WHERE id = ?
+          AND status IN ('processing', 'pending', 'deleting', 'deleted')
+      `),
+
       listOrphanedDeletedPostMedia: sqlite.prepare(`
         SELECT DISTINCT pm.post_id
         FROM post_media pm
@@ -1457,6 +1473,8 @@ function createBoardDb(options = {}) {
         content,
         createdBy = null,
         enforceRole = null,
+        sessionTokenHash = null,
+        expectedAuthVersion = undefined,
         attachments = [],
         nowIso = new Date().toISOString(),
       }) {
@@ -1464,12 +1482,49 @@ function createBoardDb(options = {}) {
         const utcNowIso = normalizeUtcIso(nowIso);
 
         return runInTransaction(() => {
-          // 0. Step 2/3: 書き込み確定時点でロール権限（投稿＋画像添付あり時は upload_image も両方）を再確認
-          if (enforceRole !== null && enforceRole !== undefined) {
-            const perms = readRolePermissionsMap(enforceRole);
+          // 0. Step 2/3: 書き込み確定時点でセッション・認証版・生きたロール権限（投稿＋画像添付あり時は upload_image も両方）を再確認
+          if (sessionTokenHash) {
+            const liveSess = stmts.getSessionAndUserByTokenHash.get(sessionTokenHash);
+            if (!liveSess || String(liveSess.expires_at) <= utcNowIso) {
+              throw new ValidationError(
+                'セッションが失効または期限切れです。再ログインしてください。',
+                401,
+                'SESSION_EXPIRED'
+              );
+            }
+            if (
+              createdBy !== null &&
+              createdBy !== undefined &&
+              Number(liveSess.user_id) !== Number(createdBy)
+            ) {
+              throw new ValidationError(
+                '認証アカウントが一致しません。再ログインしてください。',
+                401,
+                'SESSION_EXPIRED'
+              );
+            }
+            if (
+              expectedAuthVersion !== undefined &&
+              expectedAuthVersion !== null &&
+              Number(liveSess.auth_version) !== Number(expectedAuthVersion)
+            ) {
+              throw new ValidationError(
+                '認証状態が変更されたため再ログインが必要です。',
+                401,
+                'SESSION_EXPIRED'
+              );
+            }
+            if (Boolean(liveSess.must_change_password)) {
+              throw new ValidationError(
+                '仮パスワードを変更するまで投稿できません。',
+                403,
+                'PASSWORD_CHANGE_REQUIRED'
+              );
+            }
+            const perms = readRolePermissionsMap(liveSess.role);
             if (!perms.create_post) {
               throw new ValidationError(
-                enforceRole === 'guest'
+                liveSess.role === 'guest'
                   ? '現在、未ログイン状態での新規投稿は停止されています。ログインしてから投稿してください。'
                   : '現在、一般会員による新規投稿は管理者により制限されています。',
                 403,
@@ -1483,25 +1538,53 @@ function createBoardDb(options = {}) {
                 'PERMISSION_DENIED'
               );
             }
-          }
-
-          if (cleanAttachments.length > 0) {
-            if (!Number.isSafeInteger(createdBy) || createdBy < 1) {
+            if (cleanAttachments.length > 0 && (!Number.isSafeInteger(createdBy) || createdBy < 1)) {
               throw new ValidationError(
                 '画像を添付して投稿するには会員ログインが必要です。',
                 403,
                 'PERMISSION_DENIED'
               );
             }
-            const creator = stmts.getUserById.get(createdBy);
-            if (!creator) {
-              throw new ValidationError('会員情報が見つかりません。', 401, 'SESSION_EXPIRED');
+          } else {
+            let creator = null;
+            if (createdBy !== null && createdBy !== undefined) {
+              creator = stmts.getUserById.get(createdBy);
+              if (!creator) {
+                throw new ValidationError('会員情報が見つかりません。', 401, 'SESSION_EXPIRED');
+              }
+              if (cleanAttachments.length > 0 && Boolean(creator.must_change_password)) {
+                throw new ValidationError(
+                  '仮パスワードを変更するまで画像付き投稿はできません。',
+                  403,
+                  'PASSWORD_CHANGE_REQUIRED'
+                );
+              }
             }
-            if (Boolean(creator.must_change_password)) {
+            if (enforceRole !== null && enforceRole !== undefined) {
+              const resolvedRole = creator ? creator.role : enforceRole;
+              const perms = readRolePermissionsMap(resolvedRole);
+              if (!perms.create_post) {
+                throw new ValidationError(
+                  resolvedRole === 'guest'
+                    ? '現在、未ログイン状態での新規投稿は停止されています。ログインしてから投稿してください。'
+                    : '現在、一般会員による新規投稿は管理者により制限されています。',
+                  403,
+                  'PERMISSION_DENIED'
+                );
+              }
+              if (cleanAttachments.length > 0 && !perms.upload_image) {
+                throw new ValidationError(
+                  '現在、画像アップロード権限が停止されているため画像を添付できません。',
+                  403,
+                  'PERMISSION_DENIED'
+                );
+              }
+            }
+            if (cleanAttachments.length > 0 && (!Number.isSafeInteger(createdBy) || createdBy < 1)) {
               throw new ValidationError(
-                '仮パスワードを変更するまで画像付き投稿はできません。',
+                '画像を添付して投稿するには会員ログインが必要です。',
                 403,
-                'PASSWORD_CHANGE_REQUIRED'
+                'PERMISSION_DENIED'
               );
             }
           }
@@ -3036,6 +3119,24 @@ function createBoardDb(options = {}) {
           cleanAssetId
         );
         return Number(info.changes ?? 0) === 1;
+      },
+
+      // 遅延完了×.backup.lock 等で削除が保留された未添付アセットを deleting へ再キューする（attached は対象外）
+      requeueMediaAssetForDeletion({
+        assetId,
+        errorCode = 'DEFERRED_LATE_CLEANUP',
+        nowIso = new Date().toISOString(),
+      }) {
+        const cleanAssetId = validateMediaAssetId(assetId);
+        const utcNowIso = normalizeUtcIso(nowIso);
+        const code = String(errorCode || 'DEFERRED_LATE_CLEANUP').slice(0, 64);
+        const info = stmts.requeueMediaAssetForDeletion.run(
+          code,
+          utcNowIso,
+          utcNowIso,
+          cleanAssetId
+        );
+        return { requeued: Number(info.changes ?? 0) === 1 };
       },
 
       getMediaAssetById(assetId) {

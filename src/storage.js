@@ -31,6 +31,32 @@ class BackupLockBusyError extends Error {
   }
 }
 
+function enforcePosixMode(targetPath, mode) {
+  if (process.platform !== 'win32') {
+    fs.chmodSync(targetPath, mode);
+  }
+}
+
+function enforcePosixDirTree(dirPath, rootDir, mode = 0o700) {
+  if (process.platform === 'win32') {
+    return;
+  }
+  const resolvedRoot = path.resolve(rootDir);
+  let cur = path.resolve(dirPath);
+  while (true) {
+    const rel = path.relative(resolvedRoot, cur);
+    if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+      break;
+    }
+    fs.chmodSync(cur, mode);
+    const parent = path.dirname(cur);
+    if (parent === cur) {
+      break;
+    }
+    cur = parent;
+  }
+}
+
 // ---------------------------------------------------------------------
 // 1. ストレージルート解決＆決定的ストレージキー生成（F2回収漏えい防止）
 // ---------------------------------------------------------------------
@@ -156,6 +182,7 @@ function createLocalStorageAdapter(options = {}) {
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
     throw new Error('画像保存ルートディレクトリ自体をシンボリックリンクにすることはできません。');
   }
+  enforcePosixMode(resolvedRootDir, 0o700);
   const realRootDir = fs.realpathSync(resolvedRootDir);
   const lockFilePath = path.join(resolvedRootDir, lockFileName);
 
@@ -185,6 +212,7 @@ function createLocalStorageAdapter(options = {}) {
     const dirPath = path.dirname(targetPath);
     fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
     assertNoSymlinkSegmentsFromRoot(resolvedRootDir, dirPath);
+    enforcePosixDirTree(dirPath, resolvedRootDir, 0o700);
 
     const tmpName = `.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
     const tmpPath = path.join(dirPath, tmpName);
@@ -192,6 +220,7 @@ function createLocalStorageAdapter(options = {}) {
 
     try {
       fs.writeFileSync(tmpPath, buffer, { mode: 0o600 });
+      enforcePosixMode(tmpPath, 0o600);
       fs.renameSync(tmpPath, targetPath);
       return {
         objectKey: normalizeSafeObjectKey(objectKey),
@@ -256,6 +285,21 @@ function createLocalStorageAdapter(options = {}) {
     return fs.createReadStream(null, { fd, autoClose: true });
   }
 
+  function openReadStreamWithStat(objectKey) {
+    const { fd, size } = openSafeRegularFileFd(objectKey);
+    try {
+      const stream = fs.createReadStream(null, { fd, autoClose: true });
+      return { stream, bytes: size };
+    } catch (err) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // クローズ失敗は無視
+      }
+      throw err;
+    }
+  }
+
   function statObject(objectKey) {
     const targetPath = resolveSafeAssetPath(objectKey);
     const st = fs.lstatSync(targetPath);
@@ -317,6 +361,9 @@ function createLocalStorageAdapter(options = {}) {
         );
         try {
           fs.writeFileSync(fd, payload, 'utf8');
+          if (process.platform !== 'win32' && typeof fs.fchmodSync === 'function') {
+            fs.fchmodSync(fd, 0o600);
+          }
         } finally {
           fs.closeSync(fd);
         }
@@ -492,6 +539,7 @@ function createLocalStorageAdapter(options = {}) {
     putBuffer,
     readBuffer,
     createReadStream,
+    openReadStreamWithStat,
     statObject,
     isBackupLockActive,
     acquireBackupLock,

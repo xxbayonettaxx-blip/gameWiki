@@ -29,7 +29,7 @@ const {
   DEV_SESSION_COOKIE_NAME,
 } = require('../src/auth');
 const { createLocalStorageAdapter } = require('../src/storage');
-const { createImageQueue, verifyNoMetadataLeaked } = require('../src/media');
+const { createImageQueue, verifyNoMetadataLeaked, runMediaGc } = require('../src/media');
 
 const TEST_ID_SECRET = 'test_secret_key_for_media_api_32chars!';
 
@@ -104,9 +104,11 @@ async function startMediaTestServer(options = {}) {
   runSeed(db);
 
   const mediaStorage =
-    options.omitMediaStorage === true
-      ? null
-      : createLocalStorageAdapter({ rootDir: assetsDir, envName: 'test' });
+    options.mediaStorage !== undefined
+      ? options.mediaStorage
+      : options.omitMediaStorage === true
+        ? null
+        : createLocalStorageAdapter({ rootDir: assetsDir, envName: 'test' });
   const imageQueue =
     options.imageQueue !== undefined
       ? options.imageQueue
@@ -123,6 +125,7 @@ async function startMediaTestServer(options = {}) {
     allowedOrigin: options.allowedOrigin ?? null,
     scryptQueue: createScryptQueue({ scryptFn: makeFastScryptFn() }),
     mediaStorage,
+    mediaJournal: options.mediaJournal ?? null,
     imageQueue,
     enableImageUpload: options.enableImageUpload ?? true,
     mediaConfig: options.mediaConfig ?? {},
@@ -155,12 +158,13 @@ async function startMediaTestServer(options = {}) {
   }
 
   async function stop() {
+    server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
     db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 
-  return { db, server, baseUrl, assetsDir, mediaStorage, imageQueue, cookieName, createSessionForUser, stop };
+  return { db, server, tmpDir, baseUrl, assetsDir, mediaStorage, imageQueue, cookieName, createSessionForUser, stop };
 }
 
 test('Step 3-2a API (1/3): 認証・CSRF・Content-Type・メソッド・CSP・正常一気通貫(/ と /board/)・no-store・論理削除即時遮断', async (t) => {
@@ -677,4 +681,377 @@ test('Step 3-2a API (3/3): キルスイッチ ENABLE_IMAGE_UPLOAD=false・429ク
 
   releaseBlocker();
   await Promise.all([q1, q2, q3]);
+});
+
+test('Step 3-4 回帰 (1/4): createPost TX内でセッション失効(401)と実ロール降格(403)を厳格拒否すること', async (t) => {
+  let fakeNowMs = Date.parse('2026-12-01T15:00:00.000Z');
+  const ctx = await startMediaTestServer({
+    nowFn: () => new Date(fakeNowMs),
+    mediaQuotas: { cooldownSeconds: 0 },
+  });
+  t.after(() => ctx.stop());
+
+  const tinyPng = await makeTinyPng();
+  const nowIso = new Date(fakeNowMs).toISOString();
+  const adminA = ctx.createSessionForUser({ username: 'tx_admin_a', role: 'admin', nowIso });
+  const adminB = ctx.createSessionForUser({ username: 'tx_admin_b', role: 'admin', nowIso });
+
+  const upA = await fetch(`${ctx.baseUrl}/api/media/upload`, {
+    method: 'POST',
+    headers: { Origin: ctx.baseUrl, Cookie: adminA.cookie, 'Content-Type': 'image/png' },
+    body: tinyPng,
+  });
+  assert.equal(upA.status, 201);
+  const mediaA = await upA.json();
+
+  const upB = await fetch(`${ctx.baseUrl}/api/media/upload`, {
+    method: 'POST',
+    headers: { Origin: ctx.baseUrl, Cookie: adminB.cookie, 'Content-Type': 'image/png' },
+    body: tinyPng,
+  });
+  assert.equal(upB.status, 201);
+  const mediaB = await upB.json();
+
+  const postsBefore = ctx.db.getThreadDetail(1).posts.length;
+  const authVersionA = ctx.db.getSessionAuthByTokenHash(adminA.tokenHash, nowIso).authVersion;
+  const authVersionB = ctx.db.getSessionAuthByTokenHash(adminB.tokenHash, nowIso).authVersion;
+
+  // 1. セッションは入口を通過済み想定でも、TX実行前に auth_version が進められていれば 401 SESSION_EXPIRED
+  ctx.db.execRawForTesting('UPDATE users SET auth_version = auth_version + 1 WHERE id = ?', [
+    adminA.user.id,
+  ]);
+  assert.throws(
+    () =>
+      ctx.db.createPost({
+        threadId: 1,
+        authorName: adminA.user.username,
+        visitorId: 'tx_revoked1',
+        content: '失効セッションの画像付き投稿試行',
+        createdBy: adminA.user.id,
+        enforceRole: 'admin',
+        sessionTokenHash: adminA.tokenHash,
+        expectedAuthVersion: authVersionA,
+        attachments: [{ asset_id: mediaA.asset_id, alt_text: 'テスト' }],
+        nowIso,
+      }),
+    (e) => e.statusCode === 401 && e.code === 'SESSION_EXPIRED'
+  );
+  assert.equal(ctx.db.getMediaAssetById(mediaA.asset_id).status, 'pending');
+  assert.equal(ctx.db.getThreadDetail(1).posts.length, postsBefore);
+
+  // 2. 入口で enforceRole='admin' と渡されても、TX内でDB上の実ロールが 'user' に降格＆upload_image=false なら 403 PERMISSION_DENIED
+  ctx.db.updateRolePermissions({
+    role: 'user',
+    permissions: { create_post: true, upload_image: false },
+    audit: { actorType: 'cli', actorUserId: 1, actorUsername: 'cli' },
+  });
+  ctx.db.execRawForTesting("UPDATE users SET role = 'user' WHERE id = ?", [adminB.user.id]);
+
+  assert.throws(
+    () =>
+      ctx.db.createPost({
+        threadId: 1,
+        authorName: adminB.user.username,
+        visitorId: 'tx_demoted1',
+        content: '降格ユーザーの画像付き投稿試行',
+        createdBy: adminB.user.id,
+        enforceRole: 'admin',
+        sessionTokenHash: adminB.tokenHash,
+        expectedAuthVersion: authVersionB,
+        attachments: [{ asset_id: mediaB.asset_id, alt_text: '降格テスト' }],
+        nowIso,
+      }),
+    (e) => e.statusCode === 403 && e.code === 'PERMISSION_DENIED'
+  );
+  assert.equal(ctx.db.getMediaAssetById(mediaB.asset_id).status, 'pending');
+
+  // テキストのみであれば user.create_post=true に従い成功し、セッション行削除後はテキストのみでも 401
+  const okText = ctx.db.createPost({
+    threadId: 1,
+    authorName: adminB.user.username,
+    visitorId: 'tx_demoted_txt',
+    content: '降格後のテキスト投稿のみ',
+    createdBy: adminB.user.id,
+    enforceRole: 'admin',
+    sessionTokenHash: adminB.tokenHash,
+    expectedAuthVersion: authVersionB,
+    nowIso,
+  });
+  assert.ok(okText.id > 0);
+
+  ctx.db.execRawForTesting('DELETE FROM sessions WHERE token_hash = ?', [adminB.tokenHash]);
+  assert.throws(
+    () =>
+      ctx.db.createPost({
+        threadId: 1,
+        authorName: adminB.user.username,
+        visitorId: 'tx_deleted_sess',
+        content: 'セッション行消滅後の投稿',
+        createdBy: adminB.user.id,
+        enforceRole: 'user',
+        sessionTokenHash: adminB.tokenHash,
+        expectedAuthVersion: authVersionB,
+        nowIso,
+      }),
+    (e) => e.statusCode === 401 && e.code === 'SESSION_EXPIRED'
+  );
+});
+
+test('Step 3-4 回帰 (2/4): 遅延アップロードの事前遮断と .backup.lock 中の再キュー後 GC 完全回収', async (t) => {
+  const tinyPng = await makeTinyPng();
+
+  // A. 変換中に予約期限切れ→ディスク書き込み前に408遮断されファイル0件
+  let nowAMs = Date.parse('2026-12-01T16:00:00.000Z');
+  const rawQueueA = createImageQueue({ configureOnInit: false });
+  let ctxA;
+  const delayedPreWriteQueue = {
+    enqueue: rawQueueA.enqueue,
+    getStats: rawQueueA.getStats,
+    async processImage(buf, opts) {
+      const converted = await rawQueueA.processImage(buf, opts);
+      nowAMs += 180_000;
+      runMediaGc({ db: ctxA.db, storage: ctxA.mediaStorage, nowIso: new Date(nowAMs).toISOString() });
+      return converted;
+    },
+  };
+  ctxA = await startMediaTestServer({
+    nowFn: () => new Date(nowAMs),
+    imageQueue: delayedPreWriteQueue,
+    mediaQuotas: { processingTtlSeconds: 60, cooldownSeconds: 0 },
+  });
+  t.after(() => ctxA.stop());
+
+  const userA = ctxA.createSessionForUser({
+    username: 'late_pre_u',
+    role: 'user',
+    nowIso: new Date(nowAMs).toISOString(),
+  });
+  const resA = await fetch(`${ctxA.baseUrl}/api/media/upload`, {
+    method: 'POST',
+    headers: { Origin: ctxA.baseUrl, Cookie: userA.cookie, 'Content-Type': 'image/png' },
+    body: tinyPng,
+  });
+  assert.equal(resA.status, 408);
+  assert.equal((await resA.json()).code, 'UPLOAD_RESERVATION_EXPIRED');
+  assert.deepEqual(listFilesRecursive(ctxA.assetsDir), []);
+
+  // B. ストレージ書き込み直後〜finalize前に対象が GC で deleted になり、かつ .backup.lock が有効なケース
+  let nowBMs = Date.parse('2026-12-01T17:00:00.000Z');
+  const tmpDirB = fs.mkdtempSync(path.join(os.tmpdir(), 'basic-board-late-lock-'));
+  const assetsDirB = path.join(tmpDirB, 'assets');
+  const baseStorageB = createLocalStorageAdapter({ rootDir: assetsDirB, envName: 'test' });
+  let ctxB;
+  let capturedAssetId = null;
+  let putCount = 0;
+
+  const interceptingStorage = {
+    ...baseStorageB,
+    putBuffer(objectKey, buffer) {
+      const putRes = baseStorageB.putBuffer(objectKey, buffer);
+      putCount += 1;
+      if (putCount === 2) {
+        // キー規則 test/post/YYYYMM/<assetId>/<variant>.webp から assetId を抽出し、レース状態を強制再現
+        capturedAssetId = objectKey.split('/')[3];
+        nowBMs += 180_000;
+        const raceIso = new Date(nowBMs).toISOString();
+        ctxB.db.expireStaleMediaAssets(raceIso, 50);
+        ctxB.db.markMediaAssetDeleted(capturedAssetId, raceIso);
+        baseStorageB.acquireBackupLock({ holder: 'test-late-backup-lock', nowMs: nowBMs });
+      }
+      return putRes;
+    },
+  };
+
+  ctxB = await startMediaTestServer({
+    nowFn: () => new Date(nowBMs),
+    mediaStorage: interceptingStorage,
+    mediaQuotas: { processingTtlSeconds: 60, cooldownSeconds: 0 },
+  });
+  t.after(async () => {
+    await ctxB.stop();
+    fs.rmSync(tmpDirB, { recursive: true, force: true });
+  });
+
+  const userB = ctxB.createSessionForUser({
+    username: 'late_lock_u',
+    role: 'user',
+    nowIso: new Date(nowBMs).toISOString(),
+  });
+  const resB = await fetch(`${ctxB.baseUrl}/api/media/upload`, {
+    method: 'POST',
+    headers: { Origin: ctxB.baseUrl, Cookie: userB.cookie, 'Content-Type': 'image/png' },
+    body: tinyPng,
+  });
+  assert.equal(resB.status, 408);
+  assert.equal((await resB.json()).code, 'UPLOAD_RESERVATION_EXPIRED');
+  assert.ok(capturedAssetId, 'assetId must be captured on second variant write');
+
+  // ロック中はファイルが保留されているが、DB は deleted ではなく deleting に再キューされている
+  assert.equal(listFilesRecursive(assetsDirB).length, 2);
+  const requeued = ctxB.db.getMediaAssetById(capturedAssetId);
+  assert.equal(requeued.status, 'deleting');
+  assert.equal(requeued.error_code, 'DEFERRED_LATE_CLEANUP');
+
+  // ロック中は GC も物理削除を見送る
+  const gcLocked = runMediaGc({
+    db: ctxB.db,
+    storage: baseStorageB,
+    nowIso: new Date(nowBMs + 1000).toISOString(),
+  });
+  assert.equal(gcLocked.deferredByBackupLock, true);
+  assert.equal(listFilesRecursive(assetsDirB).length, 2);
+
+  // ロック解放後の GC で決定的キーを使って完全回収され孤児 0 件となる
+  baseStorageB.releaseBackupLock();
+  const gcUnlocked = runMediaGc({
+    db: ctxB.db,
+    storage: baseStorageB,
+    nowIso: new Date(nowBMs + 2000).toISOString(),
+  });
+  assert.equal(gcUnlocked.deferredByBackupLock, false);
+  assert.equal(gcUnlocked.deletedCount, 1);
+  assert.deepEqual(listFilesRecursive(assetsDirB), []);
+  assert.equal(ctxB.db.getMediaAssetById(capturedAssetId).status, 'deleted');
+});
+
+test('Step 3-4 回帰 (3/4): openReadStreamWithStat の単体動作と配信ファイル欠損時の clean 404 応答', async (t) => {
+  const ctx = await startMediaTestServer();
+  t.after(() => ctx.stop());
+
+  const tinyPng = await makeTinyPng();
+  const user = ctx.createSessionForUser({ username: 'toctou_u', role: 'user' });
+
+  const upRes = await fetch(`${ctx.baseUrl}/api/media/upload`, {
+    method: 'POST',
+    headers: { Origin: ctx.baseUrl, Cookie: user.cookie, 'Content-Type': 'image/png' },
+    body: tinyPng,
+  });
+  assert.equal(upRes.status, 201);
+  const upData = await upRes.json();
+
+  const postRes = await fetch(`${ctx.baseUrl}/api/posts`, {
+    method: 'POST',
+    headers: { Origin: ctx.baseUrl, Cookie: user.cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      thread_id: 1,
+      content: '配信TOCTOUテスト用投稿',
+      attachments: [{ asset_id: upData.asset_id }],
+    }),
+  });
+  assert.equal(postRes.status, 201);
+
+  const assetDetail = ctx.db.getMediaAssetById(upData.asset_id);
+  const smVariant = assetDetail.variants.find((v) => v.variant === 'sm');
+  assert.ok(smVariant);
+
+  // openReadStreamWithStat 直接検証
+  const { stream, bytes } = ctx.mediaStorage.openReadStreamWithStat(smVariant.object_key);
+  const chunks = [];
+  for await (const chunk of stream) {
+    chunks.push(chunk);
+  }
+  const streamedBuf = Buffer.concat(chunks);
+  assert.equal(bytes, Number(smVariant.bytes));
+  assert.equal(streamedBuf.length, Number(smVariant.bytes));
+  assert.throws(
+    () => ctx.mediaStorage.openReadStreamWithStat('test/post/1999/01/ffffffffffffffffffffffff/sm.webp'),
+    (err) => err && err.code === 'ENOENT'
+  );
+
+  // 配信前に物理ファイルだけ欠損しても 500/ヘッダ破損にならず clean 404 MEDIA_NOT_FOUND
+  fs.unlinkSync(ctx.mediaStorage.resolveSafeAssetPath(smVariant.object_key));
+  const missingGet = await fetch(`${ctx.baseUrl}/api/media/${upData.asset_id}/sm`);
+  assert.equal(missingGet.status, 404);
+  assert.equal((await missingGet.json()).code, 'MEDIA_NOT_FOUND');
+
+  const missingHead = await fetch(`${ctx.baseUrl}/api/media/${upData.asset_id}/sm`, { method: 'HEAD' });
+  assert.equal(missingHead.status, 404);
+
+  // 残存 md は引き続き 200 で配信できること
+  const mdGet = await fetch(`${ctx.baseUrl}/api/media/${upData.asset_id}/md`);
+  assert.equal(mdGet.status, 200);
+  await mdGet.arrayBuffer();
+});
+
+test('Step 3-4 回帰 (4/4): 削除ジャーナル書込失敗時に journalWriteErrors が加算され管理削除と配信遮断は完了すること', async (t) => {
+  const failingJournal = {
+    appendEntry() {
+      throw new Error('simulated EACCES on delete journal');
+    },
+  };
+  const ctx = await startMediaTestServer({
+    mediaJournal: failingJournal,
+    mediaQuotas: { cooldownSeconds: 0 },
+  });
+  t.after(() => ctx.stop());
+
+  const tinyPng = await makeTinyPng();
+  const member = ctx.createSessionForUser({ username: 'jfail_member', role: 'user' });
+  const admin = ctx.createSessionForUser({ username: 'jfail_admin', role: 'admin' });
+
+  // 投稿1 (スレッド1): 管理削除で journalWriteErrors +1
+  const up1 = await fetch(`${ctx.baseUrl}/api/media/upload`, {
+    method: 'POST',
+    headers: { Origin: ctx.baseUrl, Cookie: member.cookie, 'Content-Type': 'image/png' },
+    body: tinyPng,
+  });
+  const a1 = await up1.json();
+  const p1Res = await fetch(`${ctx.baseUrl}/api/posts`, {
+    method: 'POST',
+    headers: { Origin: ctx.baseUrl, Cookie: member.cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      thread_id: 1,
+      content: 'ジャーナル失敗時の投稿削除テスト',
+      attachments: [{ asset_id: a1.asset_id }],
+    }),
+  });
+  assert.equal(p1Res.status, 201);
+  const { post: p1 } = await p1Res.json();
+
+  // 投稿2 (専用スレッド): スレッド物理削除で journalWriteErrors +1
+  const thTitle = '削除ジャーナル計測テストスレ';
+  const thRes = await fetch(`${ctx.baseUrl}/api/admin/threads`, {
+    method: 'POST',
+    headers: { Origin: ctx.baseUrl, Cookie: admin.cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ category_id: 1, title: thTitle }),
+  });
+  assert.equal(thRes.status, 201);
+  const { thread: th2 } = await thRes.json();
+
+  const up2 = await fetch(`${ctx.baseUrl}/api/media/upload`, {
+    method: 'POST',
+    headers: { Origin: ctx.baseUrl, Cookie: member.cookie, 'Content-Type': 'image/png' },
+    body: tinyPng,
+  });
+  const a2 = await up2.json();
+  const p2Res = await fetch(`${ctx.baseUrl}/api/posts`, {
+    method: 'POST',
+    headers: { Origin: ctx.baseUrl, Cookie: member.cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      thread_id: th2.id,
+      content: 'ジャーナル失敗時のスレッド削除テスト',
+      attachments: [{ asset_id: a2.asset_id }],
+    }),
+  });
+  assert.equal(p2Res.status, 201);
+
+  assert.equal(ctx.server.getMediaMetrics().journalWriteErrors, 0);
+
+  const delPostRes = await fetch(`${ctx.baseUrl}/api/admin/posts/${p1.id}/delete`, {
+    method: 'POST',
+    headers: { Origin: ctx.baseUrl, Cookie: admin.cookie, 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(delPostRes.status, 200);
+  assert.equal((await fetch(`${ctx.baseUrl}/api/media/${a1.asset_id}/sm`)).status, 404);
+  assert.equal(ctx.server.getMediaMetrics().journalWriteErrors, 1);
+
+  const delThreadRes = await fetch(`${ctx.baseUrl}/api/admin/threads/${th2.id}`, {
+    method: 'DELETE',
+    headers: { Origin: ctx.baseUrl, Cookie: admin.cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ confirmTitle: thTitle, expectedPostCount: 1 }),
+  });
+  assert.equal(delThreadRes.status, 200);
+  assert.equal((await fetch(`${ctx.baseUrl}/api/media/${a2.asset_id}/sm`)).status, 404);
+  assert.equal(ctx.server.getMediaMetrics().journalWriteErrors, 2);
 });
