@@ -37,12 +37,31 @@ const { validateMediaAssetId } = require('./validators');
 
 const BUNDLE_FORMAT_V5 = 'basic_board_backup_v5';
 const BACKUP_POINTER_FORMAT_V1 = 'basic_board_backup_pointer_v1';
+const BACKUP_ENV_FORMAT_V1 = 'basic_board_backup_env_v1';
+const BACKUP_ENV_FILENAME = '.backup-env.json';
+const BACKUP_OUTPUT_LOCK_FILENAME = '.backup-output.lock';
+const DEFAULT_OUTPUT_LOCK_STALE_MS = 30 * 60 * 1000;
 const RESTORE_PENDING_CLEANUP_FILENAME = '.restore-pending-cleanup.json';
 const EXPECTED_SCHEMA_V5 = 5;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const ISO_UTC_MS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const SAFE_GENERATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{3,80}$/;
 const SAFE_MEDIA_ENV_RE = /^[a-z0-9_-]{1,16}$/i;
+
+const RESTORE_CLEANUP_KIND_RULES = Object.freeze({
+  prev_db: { prefix: '.restore-prev-db-', expectDir: false, area: 'db' },
+  prev_wal: { prefix: '.restore-prev-wal-', expectDir: false, area: 'db' },
+  prev_shm: { prefix: '.restore-prev-shm-', expectDir: false, area: 'db' },
+  prev_assets: { prefix: '.restore-prev-assets-', expectDir: true, area: 'assets' },
+});
+
+class BackupOutputLockBusyError extends Error {
+  constructor(message = '別の統合バックアップ処理が同一出力先で実行中のため中断しました (.backup-output.lock)') {
+    super(message);
+    this.name = 'BackupOutputLockBusyError';
+    this.code = 'BACKUP_OUTPUT_LOCK_BUSY';
+  }
+}
 
 function parseExpectedJournalCheckpoint({ expectedJournalSeq, expectedJournalHash }) {
   const hasSeq =
@@ -214,6 +233,376 @@ function resolveBackupBundleDir(inputPath = process.env.BACKUP_BUNDLE_DIR || './
   return path.isAbsolute(trimmed)
     ? path.resolve(trimmed)
     : path.resolve(PROJECT_ROOT, trimmed);
+}
+
+function resolveCanonicalPathForCompare(targetPath) {
+  const resolved = path.resolve(targetPath);
+  const realFn =
+    typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native : fs.realpathSync;
+  let real = resolved;
+  try {
+    real = realFn(resolved);
+  } catch {
+    try {
+      const parentReal = realFn(path.dirname(resolved));
+      real = path.join(parentReal, path.basename(resolved));
+    } catch {
+      real = resolved;
+    }
+  }
+  return process.platform === 'win32' ? real.toLowerCase() : real;
+}
+
+function readJsonObjectNoSymlink(filePath, label) {
+  const st = assertNotSymlinkPath(filePath, label);
+  if (!st) {
+    return null;
+  }
+  if (!st.isFile()) {
+    throw new Error(`${label} が通常ファイルではありません: ${filePath}`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    throw new Error(`${label} の JSON パースに失敗しました: ${filePath}`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`${label} の形式が不正です: ${filePath}`);
+  }
+  return parsed;
+}
+
+/**
+ * バックアップ出力先ディレクトリの所有環境を事前検査し、他環境や判別不能な既存世代への混入・破壊を防止する（P1-1）。
+ */
+function assertBackupOutputDirOwnership(bundleBaseDir, expectedMediaEnv) {
+  const cleanExpected = validateExpectedMediaEnv(expectedMediaEnv, 'MEDIA_ENV');
+  const resolvedBase = resolveBackupBundleDir(bundleBaseDir);
+  const baseStat = assertNotSymlinkPath(resolvedBase, 'バックアップ出力先ディレクトリ');
+  if (!baseStat) {
+    return {
+      exists: false,
+      hasEnvMarker: false,
+      hasPointer: false,
+      confirmedEnv: null,
+    };
+  }
+  if (!baseStat.isDirectory()) {
+    throw new Error(`バックアップ出力先がディレクトリではありません: ${resolvedBase}`);
+  }
+
+  const allowedTopNames = new Set([
+    BACKUP_ENV_FILENAME,
+    BACKUP_OUTPUT_LOCK_FILENAME,
+    'current.json',
+    'generations',
+    'latest',
+  ]);
+  const topEntries = fs.readdirSync(resolvedBase, { withFileTypes: true });
+  let meaningfulTopCount = 0;
+  for (const entry of topEntries) {
+    if (entry.name === BACKUP_OUTPUT_LOCK_FILENAME) {
+      continue;
+    }
+    meaningfulTopCount += 1;
+    if (!allowedTopNames.has(entry.name)) {
+      throw new Error(
+        `バックアップ出力先 (${resolvedBase}) に用途不明または別用途のエントリ (${entry.name}) が存在するため安全のため中断しました。専用ディレクトリを指定してください。`
+      );
+    }
+  }
+
+  if (meaningfulTopCount === 0) {
+    return {
+      exists: true,
+      hasEnvMarker: false,
+      hasPointer: false,
+      confirmedEnv: null,
+    };
+  }
+
+  let hasEnvMarker = false;
+  let hasPointer = false;
+  let confirmedGenerationCount = 0;
+  let confirmedLegacyLatest = false;
+
+  const envMarker = readJsonObjectNoSymlink(
+    path.join(resolvedBase, BACKUP_ENV_FILENAME),
+    BACKUP_ENV_FILENAME
+  );
+  if (envMarker) {
+    if (envMarker.env_format !== BACKUP_ENV_FORMAT_V1) {
+      throw new Error(`${BACKUP_ENV_FILENAME} の形式バージョンが不正です: ${String(envMarker.env_format)}`);
+    }
+    const markerEnv = validateExpectedMediaEnv(envMarker.media_env, `${BACKUP_ENV_FILENAME} media_env`);
+    if (markerEnv !== cleanExpected) {
+      throw new Error(
+        `バックアップ出力先 (${resolvedBase}) は環境 "${markerEnv}" 専用です。期待環境 "${cleanExpected}" による書込み・上書きを拒否しました。`
+      );
+    }
+    hasEnvMarker = true;
+  }
+
+  const ptr = readJsonObjectNoSymlink(path.join(resolvedBase, 'current.json'), 'current.json');
+  if (ptr) {
+    if (ptr.pointer_format !== BACKUP_POINTER_FORMAT_V1) {
+      throw new Error(`current.json の pointer_format が不正です: ${String(ptr.pointer_format)}`);
+    }
+    const ptrEnv = validateExpectedMediaEnv(ptr.media_env, 'current.json media_env');
+    if (ptrEnv !== cleanExpected) {
+      throw new Error(
+        `既存ポインタ (current.json) の環境名 "${ptrEnv}" が期待環境 "${cleanExpected}" と一致しないためバックアップを中止しました。`
+      );
+    }
+    hasPointer = true;
+  }
+
+  const generationsDir = path.join(resolvedBase, 'generations');
+  const gensStat = assertNotSymlinkPath(generationsDir, 'generations ディレクトリ');
+  if (gensStat) {
+    if (!gensStat.isDirectory()) {
+      throw new Error(`generations がディレクトリではありません: ${generationsDir}`);
+    }
+    const genEntries = fs.readdirSync(generationsDir, { withFileTypes: true });
+    let stagingCount = 0;
+    for (const entry of genEntries) {
+      const fullEntryPath = path.join(generationsDir, entry.name);
+      const entryStat = assertNotSymlinkPath(fullEntryPath, `世代エントリ (${entry.name})`);
+      if (entry.name.startsWith('.staging-')) {
+        if (!entryStat || !entryStat.isDirectory()) {
+          throw new Error(`作業用一時エントリ (.staging-*) の形式が不正です: ${entry.name}`);
+        }
+        stagingCount += 1;
+        continue;
+      }
+      if (!entryStat || !entryStat.isDirectory()) {
+        throw new Error(`判別不能な既存世代エントリが存在するためバックアップを中止しました: ${entry.name}`);
+      }
+      const mf = readJsonObjectNoSymlink(
+        path.join(fullEntryPath, 'manifest.json'),
+        `世代 (${entry.name}) manifest.json`
+      );
+      if (!mf) {
+        throw new Error(
+          `既存世代 (${entry.name}) に manifest.json がなく環境判別できないためバックアップを中止しました。`
+        );
+      }
+      const mfEnv = validateExpectedMediaEnv(mf.media_env, `generations/${entry.name}/manifest.json media_env`);
+      if (mfEnv !== cleanExpected) {
+        throw new Error(
+          `既存世代 (${entry.name}) の環境名 "${mfEnv}" が期待環境 "${cleanExpected}" と一致しないためバックアップを中止しました。`
+        );
+      }
+      confirmedGenerationCount += 1;
+    }
+
+    if (stagingCount > 0 && confirmedGenerationCount === 0 && !hasEnvMarker && !hasPointer) {
+      throw new Error(
+        '作業途中の .staging-* のみが残存しており出力先の所有環境を判別できないためバックアップを中止しました。'
+      );
+    }
+  }
+
+  const legacyLatestDir = path.join(resolvedBase, 'latest');
+  const legacyStat = assertNotSymlinkPath(legacyLatestDir, 'legacy latest ディレクトリ');
+  if (legacyStat) {
+    if (!legacyStat.isDirectory()) {
+      throw new Error(`legacy latest がディレクトリではありません: ${legacyLatestDir}`);
+    }
+    const legacyManifest = readJsonObjectNoSymlink(
+      path.join(legacyLatestDir, 'manifest.json'),
+      'latest/manifest.json'
+    );
+    if (!legacyManifest) {
+      throw new Error('legacy latest に manifest.json がなく環境判別できないためバックアップを中止しました。');
+    }
+    const legacyEnv = validateExpectedMediaEnv(legacyManifest.media_env, 'latest/manifest.json media_env');
+    if (legacyEnv !== cleanExpected) {
+      throw new Error(
+        `既存 legacy latest の環境名 "${legacyEnv}" が期待環境 "${cleanExpected}" と一致しないためバックアップを中止しました。`
+      );
+    }
+    confirmedLegacyLatest = true;
+  }
+
+  if (!hasEnvMarker && !hasPointer && confirmedGenerationCount === 0 && !confirmedLegacyLatest) {
+    throw new Error(
+      `バックアップ出力先 (${resolvedBase}) の所有環境を判別できないため安全のため中断しました。`
+    );
+  }
+
+  return {
+    exists: true,
+    hasEnvMarker,
+    hasPointer,
+    confirmedEnv: cleanExpected,
+  };
+}
+
+/**
+ * 出力先ディレクトリ単位の排他ロック (.backup-output.lock) を取得し、世代昇格から旧世代掃除完了までを直列化する（P1-2）。
+ */
+function acquireBackupOutputLock(
+  bundleBaseDir,
+  {
+    holder = 'integrated-backup',
+    mediaEnv = 'dev',
+    nowMs = Date.now(),
+    staleMs = DEFAULT_OUTPUT_LOCK_STALE_MS,
+  } = {}
+) {
+  const resolvedBase = resolveBackupBundleDir(bundleBaseDir);
+  const lockPath = path.join(resolvedBase, BACKUP_OUTPUT_LOCK_FILENAME);
+  const lockToken = crypto.randomBytes(16).toString('hex');
+  const effectiveNowMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const effectiveStaleMs =
+    Number.isFinite(Number(staleMs)) && Number(staleMs) > 0 ? Number(staleMs) : DEFAULT_OUTPUT_LOCK_STALE_MS;
+  const payload = JSON.stringify({
+    pid: process.pid,
+    holder: String(holder || 'integrated-backup'),
+    media_env: String(mediaEnv),
+    createdAtMs: effectiveNowMs,
+    createdAtIso: new Date(effectiveNowMs).toISOString(),
+    lockToken,
+  });
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const existingStat = assertNotSymlinkPath(lockPath, BACKUP_OUTPUT_LOCK_FILENAME);
+    if (existingStat && !existingStat.isFile()) {
+      throw new BackupOutputLockBusyError();
+    }
+    try {
+      const fd = fs.openSync(
+        lockPath,
+        fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0),
+        0o600
+      );
+      try {
+        fs.writeSync(fd, payload, null, 'utf8');
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      if (process.platform !== 'win32') {
+        fs.chmodSync(lockPath, 0o600);
+      }
+      return {
+        lockPath,
+        lockToken,
+        release() {
+          try {
+            const st = assertNotSymlinkPath(lockPath, BACKUP_OUTPUT_LOCK_FILENAME);
+            if (!st) {
+              return false;
+            }
+            if (!st.isFile()) {
+              return false;
+            }
+            try {
+              const cur = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+              if (cur?.lockToken && cur.lockToken !== lockToken) {
+                return false;
+              }
+            } catch {
+              return false;
+            }
+            fs.unlinkSync(lockPath);
+            return true;
+          } catch (err) {
+            if (err && err.code === 'ENOENT') {
+              return false;
+            }
+            throw err;
+          }
+        },
+      };
+    } catch (err) {
+      if (err && err.code === 'EEXIST') {
+        let isStale = false;
+        try {
+          const st = fs.lstatSync(lockPath);
+          if (!st.isSymbolicLink() && st.isFile()) {
+            let lockCreatedAtMs = Number(st.mtimeMs);
+            try {
+              const meta = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+              if (Number.isFinite(Number(meta?.createdAtMs))) {
+                lockCreatedAtMs = Number(meta.createdAtMs);
+              }
+            } catch {
+              // ignore parse failure and fall back to mtime
+            }
+            isStale = effectiveNowMs - lockCreatedAtMs > effectiveStaleMs;
+          }
+        } catch {
+          isStale = false;
+        }
+        if (attempt === 0 && isStale) {
+          try {
+            fs.unlinkSync(lockPath);
+            continue;
+          } catch {
+            // lost race to reap stale lock
+          }
+        }
+        throw new BackupOutputLockBusyError();
+      }
+      throw err;
+    }
+  }
+  throw new BackupOutputLockBusyError();
+}
+
+function readCurrentPointerGenerationId(pointerPath) {
+  try {
+    const ptr = readJsonObjectNoSymlink(pointerPath, 'current.json');
+    if (
+      ptr &&
+      ptr.pointer_format === BACKUP_POINTER_FORMAT_V1 &&
+      typeof ptr.generation_id === 'string' &&
+      SAFE_GENERATION_ID_RE.test(ptr.generation_id)
+    ) {
+      return ptr.generation_id;
+    }
+  } catch {
+    // ignore pointer read errors during defensive recheck
+  }
+  return null;
+}
+
+/**
+ * リストア時に主削除記録と独立ミラーが同一パス・同一実体（シンボリックリンク/ハードリンク含む）でないことを検証する（P1-3）。
+ */
+function assertDistinctJournalFiles(mainPath, mirrorPath) {
+  const resMain = path.resolve(mainPath);
+  const resMirror = path.resolve(mirrorPath);
+  const sameNormalized =
+    process.platform === 'win32'
+      ? resMain.toLowerCase() === resMirror.toLowerCase()
+      : resMain === resMirror;
+  if (sameNormalized) {
+    throw new Error(`主削除記録と別保管先ミラーに同一ファイルは指定できません: ${resMirror}`);
+  }
+
+  const realMain = resolveCanonicalPathForCompare(resMain);
+  const realMirror = resolveCanonicalPathForCompare(resMirror);
+  if (realMain === realMirror) {
+    throw new Error(`主削除記録と別保管先ミラーの実体パスが同一のため独立ミラーとして受理できません: ${resMirror}`);
+  }
+
+  try {
+    const stMain = fs.statSync(resMain, { bigint: true });
+    const stMirror = fs.statSync(resMirror, { bigint: true });
+    if (stMain.dev === stMirror.dev && stMain.ino === stMirror.ino && stMain.ino !== 0n) {
+      throw new Error(
+        `主削除記録と別保管先ミラーが同一ファイル実体（ハードリンク等）のため独立ミラーとして受理できません: ${resMirror}`
+      );
+    }
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') {
+      throw err;
+    }
+  }
 }
 
 // ディレクトリ配下を再帰走査し、シンボリックリンクを拒否しつつ通常ファイルの相対キー一覧を返す
@@ -936,8 +1325,14 @@ function runIntegratedBackup(options = {}) {
       : null;
   const backupCreatedAt = normalizeUtcIsoStrict(options.nowIso || new Date().toISOString());
   const beforePromoteHook = typeof options.beforePromoteHook === 'function' ? options.beforePromoteHook : null;
+  const afterPointerCommitBeforeCleanupHook =
+    typeof options.afterPointerCommitBeforeCleanupHook === 'function'
+      ? options.afterPointerCommitBeforeCleanupHook
+      : null;
   const cleanupRemoveDirFn =
     typeof options.cleanupRemoveDirFn === 'function' ? options.cleanupRemoveDirFn : null;
+  const outputLockStaleMs = options.outputLockStaleMs;
+  const lockNowMs = options.lockNowMs;
 
   if (srcPath === ':memory:') {
     throw new Error('インメモリDBの統合バックアップには対応していません。');
@@ -949,6 +1344,9 @@ function runIntegratedBackup(options = {}) {
   if (srcStat.size === 0) {
     throw new Error(`元データベースが空（0バイト）のためバックアップを中断しました: ${srcPath}`);
   }
+
+  // ロック前 P1-1 所有環境検証: 異環境や判別不能な既存出力先なら 1 バイトも書き込まず即中断
+  assertBackupOutputDirOwnership(bundleBaseDir, mediaEnv);
 
   const liveJournal = createMediaDeleteJournal({
     journalPath,
@@ -994,26 +1392,58 @@ function runIntegratedBackup(options = {}) {
   ensureOutboxFlushedOrThrow();
 
   ensureSecureDir(bundleBaseDir, 0o700);
-  const generationsDir = path.join(bundleBaseDir, 'generations');
-  ensureSecureDir(generationsDir, 0o700);
-  const pointerPath = path.join(bundleBaseDir, 'current.json');
+  const outputLock = acquireBackupOutputLock(bundleBaseDir, {
+    holder: 'integrated-backup',
+    mediaEnv,
+    nowMs: lockNowMs !== undefined ? lockNowMs : Date.now(),
+    staleMs: outputLockStaleMs,
+  });
 
-  const compactTs = backupCreatedAt.replace(/[-:.]/g, '');
-  const genId = `${compactTs}-${crypto.randomBytes(4).toString('hex')}`;
-  if (!SAFE_GENERATION_ID_RE.test(genId)) {
-    throw new Error(`生成された generationId が不正です: ${genId}`);
-  }
-  const stagingDir = path.join(generationsDir, `.staging-${genId}`);
-  const finalGenDir = path.join(generationsDir, genId);
-
-  const liveStorage = createLocalStorageAdapter({ rootDir: assetsDir, envName: mediaEnv });
-  const lockInfo = liveStorage.acquireBackupLock({ holder: 'integrated-backup' });
-
-  let promotedDirCreated = false;
-  let pointerCommitted = false;
+  const cleanupWarnings = [];
+  let pointerPath;
+  let genId;
+  let finalGenDir;
   let pointerPayload;
   let verified;
+  let lockInfo;
+
   try {
+    // ロック取得後の再検証（TOCTOU 防止）＋所有環境マーカー確立
+    const postLockOwnership = assertBackupOutputDirOwnership(bundleBaseDir, mediaEnv);
+    if (!postLockOwnership.hasEnvMarker) {
+      writeFileAtomicSecure(
+        path.join(bundleBaseDir, BACKUP_ENV_FILENAME),
+        `${JSON.stringify(
+          {
+            env_format: BACKUP_ENV_FORMAT_V1,
+            media_env: mediaEnv,
+            created_at: backupCreatedAt,
+          },
+          null,
+          2
+        )}\n`,
+        0o600
+      );
+    }
+
+    const generationsDir = path.join(bundleBaseDir, 'generations');
+    ensureSecureDir(generationsDir, 0o700);
+    pointerPath = path.join(bundleBaseDir, 'current.json');
+
+    const compactTs = backupCreatedAt.replace(/[-:.]/g, '');
+    genId = `${compactTs}-${crypto.randomBytes(4).toString('hex')}`;
+    if (!SAFE_GENERATION_ID_RE.test(genId)) {
+      throw new Error(`生成された generationId が不正です: ${genId}`);
+    }
+    const stagingDir = path.join(generationsDir, `.staging-${genId}`);
+    finalGenDir = path.join(generationsDir, genId);
+
+    const liveStorage = createLocalStorageAdapter({ rootDir: assetsDir, envName: mediaEnv });
+    lockInfo = liveStorage.acquireBackupLock({ holder: 'integrated-backup' });
+
+    let promotedDirCreated = false;
+    let pointerCommitted = false;
+    try {
     ensureSecureDir(stagingDir, 0o700);
     const stagingDbPath = path.join(stagingDir, 'board_backup.db');
     const stagingAssetsDir = path.join(stagingDir, 'assets');
@@ -1176,67 +1606,86 @@ function runIntegratedBackup(options = {}) {
       manifest_sha256: verified.manifestSha256,
     };
     writeFileAtomicSecure(pointerPath, `${JSON.stringify(pointerPayload, null, 2)}\n`, 0o600);
-    pointerCommitted = true;
-  } catch (err) {
-    removeDirWithRetry(stagingDir);
-    if (promotedDirCreated && !pointerCommitted && fs.existsSync(finalGenDir)) {
-      removeDirWithRetry(finalGenDir);
-    }
-    throw err;
-  } finally {
-    liveStorage.releaseBackupLock();
-  }
-
-  // 6. 新ポインタ確立後は、古い世代や legacy latest/ の掃除が失敗しても新世代や current.json は破棄しない（P1-4）
-  const cleanupWarnings = [];
-  function removeOldDirSafely(dirPath, kindLabel) {
-    try {
-      if (cleanupRemoveDirFn) {
-        cleanupRemoveDirFn(dirPath, kindLabel);
-      } else {
-        removeDirWithRetry(dirPath);
+      pointerCommitted = true;
+    } catch (err) {
+      removeDirWithRetry(stagingDir);
+      if (promotedDirCreated && !pointerCommitted && fs.existsSync(finalGenDir)) {
+        removeDirWithRetry(finalGenDir);
       }
-    } catch (cleanupErr) {
-      const errMsg = String(cleanupErr?.message || cleanupErr || 'BACKUP_CLEANUP_FAILED').slice(0, 300);
-      cleanupWarnings.push({
-        path: dirPath,
-        kind: kindLabel,
-        error: errMsg,
+      throw err;
+    } finally {
+      liveStorage.releaseBackupLock();
+    }
+
+    if (afterPointerCommitBeforeCleanupHook) {
+      afterPointerCommitBeforeCleanupHook({
+        bundleBaseDir,
+        generationId: genId,
+        pointerPath,
+        bundleDir: finalGenDir,
+        outputLockPath: outputLock.lockPath,
+        manifest: verified.manifest,
       });
-      console.warn(
-        `[BACKUP] [CLEANUP_WARN] 新世代は確定済みですが旧バックアップ(${kindLabel})の削除に失敗しました: ${dirPath} (${errMsg})`
-      );
     }
-  }
 
-  try {
-    for (const entry of fs.readdirSync(generationsDir, { withFileTypes: true })) {
-      if (entry.name !== genId) {
-        removeOldDirSafely(path.join(generationsDir, entry.name), `old_generation:${entry.name}`);
+    // 6. 出力先ロック保持中かつ現行ポインタ再確認付きで旧世代を安全掃除（P1-2 + P1-4）
+    function removeOldDirSafely(dirPath, kindLabel) {
+      try {
+        if (cleanupRemoveDirFn) {
+          cleanupRemoveDirFn(dirPath, kindLabel);
+        } else {
+          removeDirWithRetry(dirPath);
+        }
+      } catch (cleanupErr) {
+        const errMsg = String(cleanupErr?.message || cleanupErr || 'BACKUP_CLEANUP_FAILED').slice(0, 300);
+        cleanupWarnings.push({
+          path: dirPath,
+          kind: kindLabel,
+          error: errMsg,
+        });
+        console.warn(
+          `[BACKUP] [CLEANUP_WARN] 新世代は確定済みですが旧バックアップ(${kindLabel})の削除に失敗しました: ${dirPath} (${errMsg})`
+        );
       }
     }
-  } catch (readGenErr) {
-    cleanupWarnings.push({
-      path: generationsDir,
-      kind: 'list_generations',
-      error: String(readGenErr?.message || readGenErr || 'READDIR_FAILED').slice(0, 300),
-    });
-  }
 
-  const legacyLatestDir = path.join(bundleBaseDir, 'latest');
-  try {
-    if (fs.existsSync(legacyLatestDir)) {
-      const lst = assertNotSymlinkPath(legacyLatestDir, 'legacy latest');
-      if (lst && lst.isDirectory()) {
-        removeOldDirSafely(legacyLatestDir, 'legacy_latest');
-      }
+    const activePointerGenId = readCurrentPointerGenerationId(pointerPath);
+    const protectedGenIds = new Set([genId]);
+    if (activePointerGenId) {
+      protectedGenIds.add(activePointerGenId);
     }
-  } catch (legacyErr) {
-    cleanupWarnings.push({
-      path: legacyLatestDir,
-      kind: 'legacy_latest',
-      error: String(legacyErr?.message || legacyErr || 'LEGACY_CLEANUP_FAILED').slice(0, 300),
-    });
+
+    try {
+      for (const entry of fs.readdirSync(generationsDir, { withFileTypes: true })) {
+        if (!protectedGenIds.has(entry.name)) {
+          removeOldDirSafely(path.join(generationsDir, entry.name), `old_generation:${entry.name}`);
+        }
+      }
+    } catch (readGenErr) {
+      cleanupWarnings.push({
+        path: generationsDir,
+        kind: 'list_generations',
+        error: String(readGenErr?.message || readGenErr || 'READDIR_FAILED').slice(0, 300),
+      });
+    }
+
+    const legacyLatestDir = path.join(bundleBaseDir, 'latest');
+    try {
+      if (fs.existsSync(legacyLatestDir)) {
+        const lst = assertNotSymlinkPath(legacyLatestDir, 'legacy latest');
+        if (lst && lst.isDirectory()) {
+          removeOldDirSafely(legacyLatestDir, 'legacy_latest');
+        }
+      }
+    } catch (legacyErr) {
+      cleanupWarnings.push({
+        path: legacyLatestDir,
+        kind: 'legacy_latest',
+        error: String(legacyErr?.message || legacyErr || 'LEGACY_CLEANUP_FAILED').slice(0, 300),
+      });
+    }
+  } finally {
+    outputLock.release();
   }
 
   return {
@@ -1370,10 +1819,12 @@ function restoreIntegratedBackup(options = {}) {
     let hasExplicitCheckpointProof = false;
 
     if (mirrorJournalPath) {
+      assertDistinctJournalFiles(journalPath, mirrorJournalPath);
       const mirrorInfo = parseAndInspectJournalFile(mirrorJournalPath, { expectedMediaEnv });
       if (!mirrorInfo.exists || mirrorInfo.sizeBytes === 0) {
         throw new Error(`指定された別保管先削除記録ミラーが見つかりません: ${mirrorJournalPath}`);
       }
+      assertDistinctJournalFiles(journalPath, mirrorJournalPath);
       assertJournalChainExtendsBaseline(liveJournalInfo, mirrorInfo, {
         baselineLabel: '主削除記録',
         currentLabel: 'ミラー削除記録',
@@ -1846,9 +2297,12 @@ function restoreIntegratedBackup(options = {}) {
 
 /**
  * リストア確定後に削除失敗して残存した旧退避ファイル群（.restore-prev-*）を安全に再削除する。
+ * P2-4: 実行前に全要素の種別・接頭辞・対象環境ディレクトリ配下一致・実体種別を検証し、
+ * 1 件でも環境外や不整合があれば一切削除せず拒否する。
  */
 function cleanupPendingRestoreArtifacts({
   dbPath = process.env.DB_PATH || './data/board.db',
+  assetsDir = undefined,
   removeFn = null,
 } = {}) {
   const destDbPath = resolveProjectDbPath(dbPath);
@@ -1856,6 +2310,20 @@ function cleanupPendingRestoreArtifacts({
     throw new Error('インメモリDBには対応していません。');
   }
   const dbParentDir = path.dirname(destDbPath);
+  const rawAssetsDir =
+    assetsDir !== undefined && assetsDir !== null && String(assetsDir).trim() !== ''
+      ? assetsDir
+      : process.env.ASSETS_DIR && process.env.ASSETS_DIR.trim() !== ''
+        ? process.env.ASSETS_DIR
+        : path.join(dbParentDir, 'assets');
+  const destAssetsDir = resolveAssetsDir(rawAssetsDir);
+  const assetsParentDir = path.dirname(destAssetsDir);
+
+  assertNotSymlinkPath(dbParentDir, 'DB親ディレクトリ');
+  assertNotSymlinkPath(assetsParentDir, 'アセット親ディレクトリ');
+  const expectedDbParentCanonical = resolveCanonicalPathForCompare(dbParentDir);
+  const expectedAssetsParentCanonical = resolveCanonicalPathForCompare(assetsParentDir);
+
   const pendingManifestPath = path.join(dbParentDir, RESTORE_PENDING_CLEANUP_FILENAME);
   const manifestStat = assertNotSymlinkPath(pendingManifestPath, RESTORE_PENDING_CLEANUP_FILENAME);
   if (!manifestStat) {
@@ -1882,31 +2350,75 @@ function cleanupPendingRestoreArtifacts({
     throw new Error(`${RESTORE_PENDING_CLEANUP_FILENAME} の pending 配列が不正です。`);
   }
 
+  // Phase 1: 1 件も削除する前に全要素の許可種別・接頭辞・環境内親ディレクトリ・ファイル種別を厳格検証
+  const validatedTargets = [];
+  for (const item of parsed.pending) {
+    if (!item || typeof item.path !== 'string' || !item.path.trim()) {
+      throw new Error(`${RESTORE_PENDING_CLEANUP_FILENAME} に不正なパス要素が含まれています。`);
+    }
+    const kind = typeof item.kind === 'string' ? item.kind.trim() : '';
+    const rule = Object.prototype.hasOwnProperty.call(RESTORE_CLEANUP_KIND_RULES, kind)
+      ? RESTORE_CLEANUP_KIND_RULES[kind]
+      : null;
+    if (!rule) {
+      throw new Error(`${RESTORE_PENDING_CLEANUP_FILENAME} に許可されていない kind が含まれています: ${String(item.kind)}`);
+    }
+
+    const targetPath = path.resolve(item.path.trim());
+    const baseName = path.basename(targetPath);
+    if (!baseName.startsWith(rule.prefix)) {
+      throw new Error(
+        `安全ガード: kind=${kind} に対して許可された接頭辞 (${rule.prefix}*) と一致しません: ${targetPath}`
+      );
+    }
+
+    const itemParentDir = path.dirname(targetPath);
+    const itemParentStat = assertNotSymlinkPath(itemParentDir, `退避項目 (${kind}) の親ディレクトリ`);
+    if (itemParentStat && !itemParentStat.isDirectory()) {
+      throw new Error(`退避項目 (${kind}) の親パスがディレクトリではありません: ${itemParentDir}`);
+    }
+    const expectedParent =
+      rule.area === 'db' ? expectedDbParentCanonical : expectedAssetsParentCanonical;
+    const actualParent = resolveCanonicalPathForCompare(itemParentDir);
+    if (actualParent !== expectedParent) {
+      throw new Error(
+        `安全ガード: 対象環境の退避先配下外のパス削除を拒否しました (kind=${kind}, path=${targetPath})`
+      );
+    }
+
+    const st = assertNotSymlinkPath(targetPath, kind);
+    if (st) {
+      if (rule.expectDir && !st.isDirectory()) {
+        throw new Error(`安全ガード: kind=${kind} の実体がディレクトリではありません: ${targetPath}`);
+      }
+      if (!rule.expectDir && !st.isFile()) {
+        throw new Error(`安全ガード: kind=${kind} の実体が通常ファイルではありません: ${targetPath}`);
+      }
+    }
+
+    validatedTargets.push({
+      item: { ...item, kind },
+      targetPath,
+      stat: st,
+    });
+  }
+
+  // Phase 2: 全件検証完了後にのみ削除を実行
   const customRemoveFn = typeof removeFn === 'function' ? removeFn : null;
   const nowIso = new Date().toISOString();
   let removedCount = 0;
   const remaining = [];
 
-  for (const item of parsed.pending) {
-    if (!item || typeof item.path !== 'string' || !item.path.trim()) {
-      throw new Error(`${RESTORE_PENDING_CLEANUP_FILENAME} に不正なパス要素が含まれています。`);
-    }
-    const targetPath = path.resolve(item.path);
-    const baseName = path.basename(targetPath);
-    if (!baseName.startsWith('.restore-prev-')) {
-      throw new Error(
-        `安全ガード: 退避一時ファイル (.restore-prev-*) 以外の削除を拒否しました: ${targetPath}`
-      );
-    }
-    const st = assertNotSymlinkPath(targetPath, item.kind || 'restore artifact');
-    if (!st) {
+  for (const validated of validatedTargets) {
+    const { item, targetPath, stat } = validated;
+    if (!stat) {
       removedCount += 1;
       continue;
     }
     try {
       if (customRemoveFn) {
-        customRemoveFn(targetPath, item.kind || 'restore_prev');
-      } else if (st.isDirectory()) {
+        customRemoveFn(targetPath, item.kind);
+      } else if (stat.isDirectory()) {
         removeDirWithRetry(targetPath);
       } else {
         fs.rmSync(targetPath, { force: true });
@@ -2043,7 +2555,11 @@ function main() {
 
     if (subcommand === 'cleanup-restore') {
       const dbFlag = parseCliFlagValue(args, '--db') || process.env.DB_PATH || './data/board.db';
-      const res = cleanupPendingRestoreArtifacts({ dbPath: dbFlag });
+      const assetsFlag = parseCliFlagValue(args, '--assets-dir');
+      const res = cleanupPendingRestoreArtifacts({
+        dbPath: dbFlag,
+        ...(assetsFlag !== undefined ? { assetsDir: assetsFlag } : {}),
+      });
       console.log(
         `[BACKUP] [CLEANUP-RESTORE-OK] foundManifest=${res.foundManifest} removed=${res.removedCount} remaining=${res.remainingCount} manifestRemoved=${res.manifestRemoved}`
       );
@@ -2090,7 +2606,11 @@ if (require.main === module) {
 module.exports = {
   BUNDLE_FORMAT_V5,
   BACKUP_POINTER_FORMAT_V1,
+  BACKUP_ENV_FORMAT_V1,
+  BACKUP_ENV_FILENAME,
+  BACKUP_OUTPUT_LOCK_FILENAME,
   RESTORE_PENDING_CLEANUP_FILENAME,
+  BackupOutputLockBusyError,
   EXPECTED_SCHEMA_V5,
   hashFileSha256,
   resolveBackupBundleDir,
