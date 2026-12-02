@@ -2617,24 +2617,67 @@ test('Phase 3-4 Codex4 P1: 複数プロセスによる未転記削除記録の�
     });
   }
 
-  // 1. 単体検証: アクティブ .lock 待機タイムアウトで MediaJournalLockBusyError、古ロック超過で自動回収成功
+  // 1. 単体検証: 別プロセスが OS 排他ロック保持中は待機上限で MediaJournalLockBusyError、解放後は即座に追記できること
   const lockTestJournalPath = path.join(sharedRoot, 'unit_lock', 'media_delete_journal.jsonl');
   fs.mkdirSync(path.dirname(lockTestJournalPath), { recursive: true });
   const activeLockPath = `${lockTestJournalPath}${JOURNAL_LOCK_SUFFIX}`;
-  fs.writeFileSync(
-    activeLockPath,
-    JSON.stringify({
-      pid: 999999,
-      lockToken: 'active-token',
-      createdAtMs: Date.now(),
-      createdAtIso: new Date().toISOString(),
-    })
-  );
+  const lockHolderScript = `
+    const { createMediaDeleteJournal } = require('./src/media_journal');
+    const [jPath] = process.argv.slice(1);
+    const arr = new Int32Array(new SharedArrayBuffer(4));
+    const j = createMediaDeleteJournal({
+      journalPath: jPath,
+      mediaEnv: 'test',
+      onBeforeAppendForTesting: () => {
+        process.stdout.write('LOCK_HELD\\n');
+        Atomics.wait(arr, 0, 0, 220);
+      },
+    });
+    j.appendEntry({
+      action: 'admin_delete_post',
+      deletedAt: '2026-12-02T09:59:00.000Z',
+      threadId: 1,
+      postIds: [99],
+      postRefs: [{ id: 99, thread_id: 1, created_at: '2026-12-02T09:49:00Z' }],
+      assets: [],
+      outboxId: 99,
+      eventId: require('node:crypto').randomUUID(),
+    });
+  `;
+  const lockHolderProc = spawn(process.execPath, ['-e', lockHolderScript, lockTestJournalPath], {
+    cwd: PROJECT_ROOT,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let holderStderr = '';
+  lockHolderProc.stderr.on('data', (chunk) => {
+    holderStderr += chunk.toString('utf8');
+  });
+  await new Promise((resolve, reject) => {
+    let out = '';
+    const timer = setTimeout(() => reject(new Error(`lockHolder timeout stderr=${holderStderr}`)), 5000);
+    lockHolderProc.stdout.on('data', (chunk) => {
+      out += chunk.toString('utf8');
+      if (out.includes('LOCK_HELD')) {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+    lockHolderProc.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    lockHolderProc.on('close', (code) => {
+      if (!out.includes('LOCK_HELD')) {
+        clearTimeout(timer);
+        reject(new Error(`lockHolder exited early code=${code} stderr=${holderStderr}`));
+      }
+    });
+  });
+
   const shortWaitJournal = createMediaDeleteJournal({
     journalPath: lockTestJournalPath,
     mediaEnv: 'test',
-    lockWaitTimeoutMs: 80,
-    lockStaleMs: 60 * 1000,
+    lockWaitTimeoutMs: 60,
   });
   assert.throws(
     () =>
@@ -2651,23 +2694,20 @@ test('Phase 3-4 Codex4 P1: 複数プロセスによる未転記削除記録の�
     (err) => err instanceof MediaJournalLockBusyError && err.code === 'MEDIA_JOURNAL_LOCK_BUSY'
   );
 
-  // 古ロック (createdAtMs が lockStaleMs 超過) は自動回収して追記・ロック解放できること
-  fs.writeFileSync(
-    activeLockPath,
-    JSON.stringify({
-      pid: 999998,
-      lockToken: 'stale-token',
-      createdAtMs: Date.now() - 5000,
-      createdAtIso: new Date(Date.now() - 5000).toISOString(),
-    })
-  );
-  const staleReapJournal = createMediaDeleteJournal({
+  const holderExit = await new Promise((resolve, reject) => {
+    lockHolderProc.on('error', reject);
+    lockHolderProc.on('close', (code) => resolve(code));
+  });
+  assert.equal(holderExit, 0, `lockHolder stderr=${holderStderr}`);
+
+  // 保持プロセスが解放した直後はロールバック残骸がなく、後続追記 (seq=2) が成功すること
+  assert.equal(fs.existsSync(`${activeLockPath}-journal`), false);
+  const afterReleaseJournal = createMediaDeleteJournal({
     journalPath: lockTestJournalPath,
     mediaEnv: 'test',
     lockWaitTimeoutMs: 500,
-    lockStaleMs: 50,
   });
-  staleReapJournal.appendEntry({
+  afterReleaseJournal.appendEntry({
     action: 'admin_delete_post',
     deletedAt: '2026-12-02T10:00:00.000Z',
     threadId: 1,
@@ -2677,8 +2717,8 @@ test('Phase 3-4 Codex4 P1: 複数プロセスによる未転記削除記録の�
     outboxId: 1,
     eventId: crypto.randomUUID(),
   });
-  assert.equal(staleReapJournal.readEntries().length, 1);
-  assert.equal(fs.existsSync(activeLockPath), false);
+  assert.equal(afterReleaseJournal.readEntries().length, 2);
+  assert.equal(fs.existsSync(`${activeLockPath}-journal`), false);
 
   // 2. 実マルチプロセス並行試験: Gen1 取得後、未転記 Outbox が 1 件ある状態で
   //    OS 子プロセス A (定期Outboxフラッシュ相当) と OS 子プロセス B (統合バックアップ) を同時実行
@@ -2835,7 +2875,14 @@ test('Phase 3-4 Codex4 P1: 複数プロセスによる未転記削除記録の�
   assert.equal(infoAfterRace2.entriesCount, 3);
   assert.equal(infoAfterRace2.lastSeq, 3);
   assert.equal(mirrorAfterRace2.lastEntrySha256, infoAfterRace2.lastEntrySha256);
-  assert.equal(fs.existsSync(`${env.journalPath}${JOURNAL_LOCK_SUFFIX}`), false);
+  assert.equal(fs.existsSync(`${env.journalPath}${JOURNAL_LOCK_SUFFIX}-journal`), false);
+  // ロックが完全に解放されており 0ms 待機でも即座に初期化検査が通ること
+  createMediaDeleteJournal({
+    journalPath: env.journalPath,
+    mediaEnv: 'test',
+    mirrorPath,
+    lockWaitTimeoutMs: 0,
+  }).ensureInitialized();
 
   // 4. 次の通常バックアップおよび Gen1 からの復元が成功し、3投稿すべて非公開・画像404になること
   const nextBak = runIntegratedBackup({
@@ -3031,4 +3078,395 @@ test('Phase 3-4 Codex4 P2: ポインタ置換途中の厳密な孤立一時フ�
   );
   assert.equal(fs.existsSync(prodOrphanTmp), true);
   assert.equal(resolveLatestBackupBundleDir(envProd.bundleBaseDir, { expectedMediaEnv: 'prod' }), prodGen1.bundleDir);
+});
+
+test('Phase 3-4 Codex5 P1: 保持者生存中は期限超過後も別処理がロックを奪えず再開後に連番が連続し、クラッシュ終了した保持者からのみ安全に引き継げること', async (t) => {
+  const sharedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'basic-board-c5p1-'));
+  const journalPath = path.join(sharedRoot, 'audit', 'media_delete_journal.jsonl');
+  const mirrorPath = path.join(sharedRoot, 'mirror_audit', 'media_delete_journal.jsonl');
+  const childProcs = [];
+  t.after(async () => {
+    for (const proc of childProcs) {
+      if (proc && proc.exitCode === null && !proc.killed) {
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // ignore cleanup kill errors
+        }
+      }
+    }
+    fs.rmSync(sharedRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  function waitForChildMarker(child, marker, getStderr) {
+    return new Promise((resolve, reject) => {
+      let stdout = '';
+      const timer = setTimeout(
+        () => reject(new Error(`marker "${marker}" timeout stderr=${getStderr()}`)),
+        5000
+      );
+      child.stdout.on('data', (chunk) => {
+        stdout += chunk.toString('utf8');
+        if (stdout.includes(marker)) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      child.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.on('close', (code) => {
+        if (!stdout.includes(marker)) {
+          clearTimeout(timer);
+          reject(new Error(`child exited before "${marker}" code=${code} stderr=${getStderr()}`));
+        }
+      });
+    });
+  }
+
+  // 1. 保持者 A が seq=1 を採番した後、旧期限(lockStaleMs=40ms)を大きく超えて 240ms 停止しても
+  //    B がロックを奪えないこと、A 再開後に seq=1 が書かれ、その後の B で seq=2 が連続すること
+  const stalledWriterScript = `
+    const crypto = require('node:crypto');
+    const { createMediaDeleteJournal } = require('./src/media_journal');
+    const [jPath, mPath] = process.argv.slice(1);
+    const waitArr = new Int32Array(new SharedArrayBuffer(4));
+    const journal = createMediaDeleteJournal({
+      journalPath: jPath,
+      mediaEnv: 'test',
+      mirrorPath: mPath,
+      lockStaleMs: 40,
+      onBeforeAppendForTesting: ({ nextSeq }) => {
+        process.stdout.write('STALLED_SEQ_' + nextSeq + '\\n');
+        Atomics.wait(waitArr, 0, 0, 240);
+      },
+    });
+    const row = journal.appendEntry({
+      action: 'admin_delete_post',
+      deletedAt: '2026-12-02T12:00:00.000Z',
+      threadId: 1,
+      postIds: [101],
+      postRefs: [{ id: 101, thread_id: 1, created_at: '2026-12-02T11:50:00Z' }],
+      assets: [],
+      outboxId: 101,
+      eventId: crypto.randomUUID(),
+    });
+    process.stdout.write('COMMITTED_SEQ_' + row.seq + '\\n');
+  `;
+
+  const procA = spawn(process.execPath, ['-e', stalledWriterScript, journalPath, mirrorPath], {
+    cwd: PROJECT_ROOT,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  childProcs.push(procA);
+  let stderrA = '';
+  procA.stderr.on('data', (chunk) => {
+    stderrA += chunk.toString('utf8');
+  });
+
+  await waitForChildMarker(procA, 'STALLED_SEQ_1', () => stderrA);
+  // 意図的に 90ms (> lockStaleMs=40ms) 経過させ、期限超過後も生存中の A がロックを維持していることを確認
+  await new Promise((r) => setTimeout(r, 90));
+
+  const contenderB = createMediaDeleteJournal({
+    journalPath,
+    mediaEnv: 'test',
+    mirrorPath,
+    lockStaleMs: 40,
+    lockWaitTimeoutMs: 50,
+  });
+  assert.throws(
+    () =>
+      contenderB.appendEntry({
+        action: 'admin_delete_post',
+        deletedAt: '2026-12-02T12:00:05.000Z',
+        threadId: 1,
+        postIds: [102],
+        postRefs: [{ id: 102, thread_id: 1, created_at: '2026-12-02T11:51:00Z' }],
+        assets: [],
+        outboxId: 102,
+        eventId: crypto.randomUUID(),
+      }),
+    (err) => err instanceof MediaJournalLockBusyError && err.code === 'MEDIA_JOURNAL_LOCK_BUSY'
+  );
+
+  const exitA = await new Promise((resolve, reject) => {
+    procA.on('error', reject);
+    procA.on('close', (code) => resolve(code));
+  });
+  assert.equal(exitA, 0, `procA failed stderr=${stderrA}`);
+
+  const rowB = contenderB.appendEntry({
+    action: 'admin_delete_post',
+    deletedAt: '2026-12-02T12:00:10.000Z',
+    threadId: 1,
+    postIds: [102],
+    postRefs: [{ id: 102, thread_id: 1, created_at: '2026-12-02T11:51:00Z' }],
+    assets: [],
+    outboxId: 102,
+    eventId: crypto.randomUUID(),
+  });
+  assert.equal(rowB.seq, 2);
+
+  const afterLiveStall = parseAndInspectJournalFile(journalPath, { expectedMediaEnv: 'test' });
+  const mirrorAfterLiveStall = parseAndInspectJournalFile(mirrorPath, { expectedMediaEnv: 'test' });
+  assert.equal(afterLiveStall.entriesCount, 2);
+  assert.equal(afterLiveStall.lastSeq, 2);
+  assert.equal(mirrorAfterLiveStall.lastEntrySha256, afterLiveStall.lastEntrySha256);
+
+  // 2. ロック保持中に強制終了 (SIGKILL) されたプロセス C からは OS が排他を解放し、D が安全に seq=3 を引き継げること
+  const crashHolderScript = `
+    const crypto = require('node:crypto');
+    const { createMediaDeleteJournal } = require('./src/media_journal');
+    const [jPath, mPath] = process.argv.slice(1);
+    const waitArr = new Int32Array(new SharedArrayBuffer(4));
+    const journal = createMediaDeleteJournal({
+      journalPath: jPath,
+      mediaEnv: 'test',
+      mirrorPath: mPath,
+      onBeforeAppendForTesting: () => {
+        process.stdout.write('HOLDING_FOR_CRASH\\n');
+        Atomics.wait(waitArr, 0, 0, 30000);
+      },
+    });
+    journal.appendEntry({
+      action: 'admin_delete_post',
+      deletedAt: '2026-12-02T12:01:00.000Z',
+      threadId: 1,
+      postIds: [999],
+      postRefs: [{ id: 999, thread_id: 1, created_at: '2026-12-02T11:55:00Z' }],
+      assets: [],
+      outboxId: 999,
+      eventId: crypto.randomUUID(),
+    });
+  `;
+  const procC = spawn(process.execPath, ['-e', crashHolderScript, journalPath, mirrorPath], {
+    cwd: PROJECT_ROOT,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  childProcs.push(procC);
+  let stderrC = '';
+  procC.stderr.on('data', (chunk) => {
+    stderrC += chunk.toString('utf8');
+  });
+  await waitForChildMarker(procC, 'HOLDING_FOR_CRASH', () => stderrC);
+
+  // C が生存している間は lockStaleMs を超えても奪えないこと
+  await new Promise((r) => setTimeout(r, 80));
+  const contenderD = createMediaDeleteJournal({
+    journalPath,
+    mediaEnv: 'test',
+    mirrorPath,
+    lockStaleMs: 30,
+    lockWaitTimeoutMs: 50,
+  });
+  assert.throws(
+    () =>
+      contenderD.appendEntry({
+        action: 'admin_delete_post',
+        deletedAt: '2026-12-02T12:01:05.000Z',
+        threadId: 1,
+        postIds: [103],
+        postRefs: [{ id: 103, thread_id: 1, created_at: '2026-12-02T11:52:00Z' }],
+        assets: [],
+        outboxId: 103,
+        eventId: crypto.randomUUID(),
+      }),
+    MediaJournalLockBusyError
+  );
+
+  // C を SIGKILL で強制終了した後、OS 解放により D が即座に引き継いで seq=3 を追記できること
+  procC.kill('SIGKILL');
+  await new Promise((resolve) => procC.on('close', resolve));
+
+  const rowD = contenderD.appendEntry({
+    action: 'admin_delete_post',
+    deletedAt: '2026-12-02T12:01:10.000Z',
+    threadId: 1,
+    postIds: [103],
+    postRefs: [{ id: 103, thread_id: 1, created_at: '2026-12-02T11:52:00Z' }],
+    assets: [],
+    outboxId: 103,
+    eventId: crypto.randomUUID(),
+  });
+  assert.equal(rowD.seq, 3);
+
+  const finalInfo = parseAndInspectJournalFile(journalPath, { expectedMediaEnv: 'test' });
+  const finalMirror = parseAndInspectJournalFile(mirrorPath, { expectedMediaEnv: 'test' });
+  assert.equal(finalInfo.entriesCount, 3);
+  assert.equal(finalInfo.lastSeq, 3);
+  assert.deepEqual(
+    finalInfo.entries.map((e) => e.seq),
+    [1, 2, 3]
+  );
+  assert.equal(finalMirror.lastEntrySha256, finalInfo.lastEntrySha256);
+});
+
+test('Phase 3-4 Codex5 P2: ロック競合中のWeb管理削除・定期転記がイベントループを止めず即座に応答し、非公開化とOutbox維持・競合解除後の再試行が完了すること', async (t) => {
+  const sharedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'basic-board-c5p2-'));
+  const mirrorPath = path.join(sharedRoot, 'mirror_audit', 'media_delete_journal.jsonl');
+  let env = null;
+  let holderProc = null;
+  t.after(async () => {
+    if (holderProc && holderProc.exitCode === null && !holderProc.killed) {
+      try {
+        holderProc.kill('SIGKILL');
+      } catch {
+        // ignore cleanup kill errors
+      }
+    }
+    if (env) await env.stop({ cleanupDir: false });
+    fs.rmSync(sharedRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  // 既定値 (lockWaitTimeoutMs=5000) で生成された journal であっても、Web 側の転記が 0ms 非ブロッキングで動くことを検証
+  env = await createIsolatedEnvironment({
+    rootDir: sharedRoot,
+    mirrorJournalPath: mirrorPath,
+    initialNowMs: Date.parse('2026-12-02T13:00:00.000Z'),
+  });
+  const alice = env.createSession({ username: 'c5p2_alice', role: 'user' });
+  const admin = env.createSession({ username: 'c5p2_admin', role: 'admin' });
+
+  const item1 = await env.uploadAndPost(alice.cookie, {
+    threadId: 1,
+    content: 'C5P2_競合中削除対象投稿_HideImmediately',
+    rgb: { r: 210, g: 50, b: 90 },
+  });
+  const thRes = await fetch(`${env.baseUrl}/api/admin/threads`, {
+    method: 'POST',
+    headers: { Origin: env.baseUrl, Cookie: admin.cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ categoryId: 1, title: 'C5P2物理削除スレッド' }),
+  });
+  assert.equal(thRes.status, 201);
+  const th2 = (await thRes.json()).thread;
+  const item2 = await env.uploadAndPost(alice.cookie, {
+    threadId: th2.id,
+    content: 'C5P2_競合中スレッド削除対象',
+    rgb: { r: 50, g: 160, b: 220 },
+  });
+
+  // 別 OS 子プロセスで削除ジャーナルの排他ロックを持続的に保持させる
+  const lockHoldScript = `
+    const { createMediaDeleteJournal } = require('./src/media_journal');
+    const [jPath, mPath] = process.argv.slice(1);
+    const waitArr = new Int32Array(new SharedArrayBuffer(4));
+    const journal = createMediaDeleteJournal({
+      journalPath: jPath,
+      mediaEnv: 'test',
+      mirrorPath: mPath,
+      onBeforeAppendForTesting: () => {
+        process.stdout.write('LOCK_ACTIVE\\n');
+        Atomics.wait(waitArr, 0, 0, 30000);
+      },
+    });
+    journal.appendEntry({
+      action: 'admin_delete_post',
+      deletedAt: '2026-12-02T12:59:00.000Z',
+      threadId: 1,
+      postIds: [888],
+      postRefs: [{ id: 888, thread_id: 1, created_at: '2026-12-02T12:50:00Z' }],
+      assets: [],
+      outboxId: 888,
+      eventId: require('node:crypto').randomUUID(),
+    });
+  `;
+  holderProc = spawn(process.execPath, ['-e', lockHoldScript, env.journalPath, mirrorPath], {
+    cwd: PROJECT_ROOT,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let holderErr = '';
+  holderProc.stderr.on('data', (c) => {
+    holderErr += c.toString('utf8');
+  });
+  await new Promise((resolve, reject) => {
+    let out = '';
+    const tmo = setTimeout(() => reject(new Error(`lockHold timeout stderr=${holderErr}`)), 5000);
+    holderProc.stdout.on('data', (c) => {
+      out += c.toString('utf8');
+      if (out.includes('LOCK_ACTIVE')) {
+        clearTimeout(tmo);
+        resolve();
+      }
+    });
+    holderProc.on('close', (code) => {
+      if (!out.includes('LOCK_ACTIVE')) {
+        clearTimeout(tmo);
+        reject(new Error(`lockHold closed early code=${code} stderr=${holderErr}`));
+      }
+    });
+  });
+
+  // ロック競合を維持したまま、10ms タイマー + 通常閲覧 + 管理投稿削除 + 管理スレッド削除 + 定期転記を同時実行
+  const timerStart = performance.now();
+  let timerActualMs = -1;
+  const timerDone = new Promise((resolve) => {
+    setTimeout(() => {
+      timerActualMs = performance.now() - timerStart;
+      resolve();
+    }, 10);
+  });
+
+  const opStart = performance.now();
+  const [bootRes, threadViewRes, delPostRes, delThreadRes] = await Promise.all([
+    fetch(`${env.baseUrl}/api/bootstrap`),
+    fetch(`${env.baseUrl}/api/threads/1`),
+    fetch(`${env.baseUrl}/api/admin/posts/${item1.post.id}/delete`, {
+      method: 'POST',
+      headers: { Origin: env.baseUrl, Cookie: admin.cookie, 'Content-Type': 'application/json' },
+      body: '{}',
+    }),
+    fetch(`${env.baseUrl}/api/admin/threads/${th2.id}`, {
+      method: 'DELETE',
+      headers: { Origin: env.baseUrl, Cookie: admin.cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirmTitle: 'C5P2物理削除スレッド', expectedPostCount: 1 }),
+    }),
+  ]);
+  const periodicTickRes = env.server.flushDeleteJournalOutbox('2026-12-02T13:02:00.000Z', {
+    action: 'periodic_flush',
+  });
+  const totalElapsedMs = performance.now() - opStart;
+  await timerDone;
+
+  // イベントループが 5,000ms 等で停止せず即座に応答していること
+  assert.equal(timerActualMs >= 0 && timerActualMs < 300, true, `timer stalled: ${timerActualMs}ms`);
+  assert.equal(totalElapsedMs < 1000, true, `requests stalled: ${totalElapsedMs}ms`);
+  assert.equal(bootRes.status, 200);
+  assert.equal(threadViewRes.status, 200);
+  assert.equal(delPostRes.status, 200);
+  assert.equal(delThreadRes.status, 200);
+
+  // DB 非公開化＆配信遮断は即時に完了し、Outbox は削除されず転記保留となること
+  assert.equal((await fetch(`${env.baseUrl}/api/media/${item1.assetId}/sm`)).status, 404);
+  assert.equal((await fetch(`${env.baseUrl}/api/media/${item2.assetId}/sm`)).status, 404);
+  const th1Detail = env.db.getThreadDetail(1);
+  assert.equal(th1Detail.posts.find((p) => p.id === item1.post.id).is_deleted, 1);
+  assert.equal(env.db.getThreadDetail(th2.id), null);
+
+  assert.equal(periodicTickRes.deferredByLock, true);
+  assert.equal(periodicTickRes.failedCount, 0);
+  const midMetrics = env.server.getMediaMetrics();
+  assert.equal(midMetrics.pendingDeleteJournalOutbox, 2);
+  assert.equal(midMetrics.journalWriteErrors, 0);
+  assert.equal(midMetrics.journalDeferredByLock >= 3, true);
+
+  // ロック保持プロセス終了後、定期転記の再試行で2件が連番・ハッシュ連鎖付きで完全に転記されること
+  holderProc.kill('SIGKILL');
+  await new Promise((resolve) => holderProc.on('close', resolve));
+  holderProc = null;
+
+  const recoverFlush = env.server.flushDeleteJournalOutbox('2026-12-02T13:05:00.000Z', {
+    action: 'periodic_flush',
+  });
+  assert.equal(recoverFlush.deferredByLock, false);
+  assert.equal(recoverFlush.failedCount, 0);
+  assert.equal(recoverFlush.flushedCount, 2);
+  assert.equal(recoverFlush.remainingPending, 0);
+
+  const mainInfo = parseAndInspectJournalFile(env.journalPath, { expectedMediaEnv: 'test' });
+  const mirrorInfo = parseAndInspectJournalFile(mirrorPath, { expectedMediaEnv: 'test' });
+  assert.equal(mainInfo.entriesCount, 2);
+  assert.equal(mainInfo.lastSeq, 2);
+  assert.equal(mirrorInfo.lastEntrySha256, mainInfo.lastEntrySha256);
 });

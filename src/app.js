@@ -494,6 +494,7 @@ function createApp(options = {}) {
     uploadRejected503: 0,
     mediaDelivered: 0,
     journalWriteErrors: 0,
+    journalDeferredByLock: 0,
   };
 
   function refreshDiskUsageCache() {
@@ -518,16 +519,28 @@ function createApp(options = {}) {
       return {
         flushedCount: 0,
         failedCount: 0,
+        deferredByLock: false,
         remainingPending: db.countPendingDeleteJournalOutbox(),
         lastError: null,
       };
     }
+    // Web プロセス（管理削除・定期転記）はイベントループを止めないよう待機 0ms（非ブロッキング）で実行し、
+    // ロック競合時は Outbox を未転記のまま残して次回の定期転記へ委ねる。
     const res = flushDeleteJournalOutbox({
       db,
       journal: mediaJournal,
       nowIso,
+      lockWaitTimeoutMs: 0,
       throwOnError: false,
     });
+    if (res.deferredByLock) {
+      mediaMetrics.journalDeferredByLock += 1;
+      if (!quiet) {
+        console.log(
+          `[INFO] [MEDIA_JOURNAL_DEFERRED] action=${action} pendingOutbox=${res.remainingPending}`
+        );
+      }
+    }
     if (res.failedCount > 0) {
       mediaMetrics.journalWriteErrors += res.failedCount;
       console.error(
@@ -2445,8 +2458,11 @@ function createApp(options = {}) {
   });
 
   server.refreshDiskUsageCache = refreshDiskUsageCache;
-  server.flushDeleteJournalOutbox = (nowIso = nowFn().toISOString()) =>
-    flushDeleteJournalOutboxSafely({ action: 'scheduled_or_manual', nowIso });
+  server.flushDeleteJournalOutbox = (nowIso = nowFn().toISOString(), extraOptions = {}) =>
+    flushDeleteJournalOutboxSafely({
+      action: extraOptions?.action || 'scheduled_or_manual',
+      nowIso,
+    });
 
   return server;
 }

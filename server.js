@@ -88,17 +88,24 @@ function startServer() {
     journalPath: mediaDeleteJournalPath,
     mediaEnv,
     mirrorPath: mediaDeleteJournalMirrorPath,
+    lockWaitTimeoutMs: 0,
   });
   const imageQueue = createImageQueue();
 
   // 2b. 削除ジャーナル初期化 ＋ v1.2 ロールバック等孤立補正 ＋ 未転記Outbox再送 ＋ 起動時 GC
   const startupNowIso = new Date().toISOString();
   try {
-    mediaJournal.ensureInitialized({ mediaEnv, nowIso: startupNowIso });
+    mediaJournal.ensureInitialized({ mediaEnv, nowIso: startupNowIso, lockWaitTimeoutMs: 1000 });
   } catch (journalInitErr) {
-    console.error(
-      `[CRITICAL] [MEDIA_JOURNAL_FAIL] action=startup_init err=${journalInitErr?.message || 'unknown error'}`
-    );
+    if (journalInitErr?.code === 'MEDIA_JOURNAL_LOCK_BUSY') {
+      console.warn(
+        `[WARN] [MEDIA_JOURNAL_DEFERRED] action=startup_init err=${journalInitErr?.message || 'locked'}`
+      );
+    } else {
+      console.error(
+        `[CRITICAL] [MEDIA_JOURNAL_FAIL] action=startup_init err=${journalInitErr?.message || 'unknown error'}`
+      );
+    }
   }
   const reconcileResult = db.reconcileOrphanedDeletedPostMedia(startupNowIso, {
     journalAction: 'startup_reconcile',
@@ -112,9 +119,15 @@ function startServer() {
     db,
     journal: mediaJournal,
     nowIso: startupNowIso,
+    lockWaitTimeoutMs: 1000,
     throwOnError: false,
   });
-  if (startupFlush.failedCount > 0 || startupFlush.remainingPending > 0) {
+  if (startupFlush.deferredByLock) {
+    console.warn(
+      `[WARN] [MEDIA_JOURNAL_DEFERRED] action=startup_flush flushed=${startupFlush.flushedCount} pendingOutbox=${startupFlush.remainingPending}`
+    );
+  }
+  if (startupFlush.failedCount > 0 || (!startupFlush.deferredByLock && startupFlush.remainingPending > 0)) {
     console.error(
       `[CRITICAL] [MEDIA_JOURNAL_FAIL] action=startup_flush flushed=${startupFlush.flushedCount} pendingOutbox=${startupFlush.remainingPending} err=${startupFlush.lastError || 'unknown error'}`
     );
@@ -159,12 +172,7 @@ function startServer() {
     gcTimer = setInterval(() => {
       const tickIso = new Date().toISOString();
       try {
-        const res = flushDeleteJournalOutbox({ db, journal: mediaJournal, nowIso: tickIso, throwOnError: false });
-        if (res.failedCount > 0) {
-          console.error(
-            `[CRITICAL] [MEDIA_JOURNAL_FAIL] action=periodic_flush pendingOutbox=${res.remainingPending} err=${res.lastError || 'unknown'}`
-          );
-        }
+        server.flushDeleteJournalOutbox(tickIso, { action: 'periodic_flush' });
       } catch (flushErr) {
         console.error(`[CRITICAL] [MEDIA_JOURNAL_FAIL] action=periodic_flush err=${flushErr?.message || 'unknown error'}`);
       }
