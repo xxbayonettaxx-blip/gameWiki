@@ -10,6 +10,7 @@
 //   - 投稿本文・ユーザー名・IPアドレス・認証情報は一切記録せず、非PIIの識別子と日時のみ保持する。
 //   - シンボリックリンク（O_NOFOLLOW / lstat）を拒否し、監査ディレクトリは 0700、ファイルは 0600 に固定する。
 //   - flushDeleteJournalOutbox により DB の Transactional Outbox から不変 UUID (event_id) 重複排除付きで冪等転記する。
+//   - 主削除記録ごとのファイル排他ロック (.lock) により初期化・重複照合・連番採番・追記・ミラー同期を直列化する。
 // ---------------------------------------------------------------------------
 
 'use strict';
@@ -24,11 +25,29 @@ const DEFAULT_DELETE_JOURNAL_PATH = path.join(PROJECT_ROOT, 'data', 'audit', 'me
 
 const JOURNAL_SCHEMA_VERSION_V1 = 1;
 const JOURNAL_SCHEMA_VERSION = 2;
+const JOURNAL_LOCK_SUFFIX = '.lock';
+const DEFAULT_JOURNAL_LOCK_WAIT_MS = 5000;
+const DEFAULT_JOURNAL_LOCK_STALE_MS = 60 * 1000;
 const ZERO_HASH_64 = '0'.repeat(64);
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ISO_UTC_MS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const SAFE_MEDIA_ENV_RE = /^[a-z0-9_-]{1,16}$/i;
+
+class MediaJournalLockBusyError extends Error {
+  constructor(message = '削除ジャーナル書込排他ロックの待機上限を超過しました (.lock)') {
+    super(message);
+    this.name = 'MediaJournalLockBusyError';
+    this.code = 'MEDIA_JOURNAL_LOCK_BUSY';
+  }
+}
+
+const SLEEP_WAIT_ARRAY = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSyncMs(ms) {
+  const waitMs = Math.max(1, Math.min(250, Number(ms) || 10));
+  Atomics.wait(SLEEP_WAIT_ARRAY, 0, 0, waitMs);
+}
 
 const ALLOWED_V1_JOURNAL_KEYS = new Set([
   'v',
@@ -743,8 +762,146 @@ function createMediaDeleteJournal(options = {}) {
     options.mirrorPath !== undefined && options.mirrorPath !== null && String(options.mirrorPath).trim() !== ''
       ? resolveDeleteJournalPath(options.mirrorPath)
       : null;
-  if (mirrorPath && mirrorPath === journalPath) {
-    throw new Error('削除ジャーナルのミラー先に同一ファイルパスは指定できません。');
+  const lockPath = `${journalPath}${JOURNAL_LOCK_SUFFIX}`;
+  const isSameFilePath = (a, b) =>
+    process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+  if (mirrorPath && (isSameFilePath(mirrorPath, journalPath) || isSameFilePath(mirrorPath, lockPath))) {
+    throw new Error('削除ジャーナルのミラー先に同一ファイル・ロックパスは指定できません。');
+  }
+
+  const lockWaitTimeoutMs =
+    options.lockWaitTimeoutMs !== undefined &&
+    Number.isFinite(Number(options.lockWaitTimeoutMs)) &&
+    Number(options.lockWaitTimeoutMs) >= 0
+      ? Number(options.lockWaitTimeoutMs)
+      : DEFAULT_JOURNAL_LOCK_WAIT_MS;
+  const lockStaleMs =
+    options.lockStaleMs !== undefined &&
+    Number.isFinite(Number(options.lockStaleMs)) &&
+    Number(options.lockStaleMs) > 0
+      ? Number(options.lockStaleMs)
+      : DEFAULT_JOURNAL_LOCK_STALE_MS;
+
+  function acquireWriteLock() {
+    ensureSecureAuditDirectory(journalPath);
+    const lockToken = crypto.randomBytes(16).toString('hex');
+    const startedAtMs = Date.now();
+    let reapedStaleOnce = false;
+
+    while (true) {
+      const existingStat = assertNotSymlink(lockPath, '削除ジャーナル排他ロック');
+      if (existingStat && !existingStat.isFile()) {
+        throw new Error(`削除ジャーナル排他ロックパスが通常ファイルではありません: ${lockPath}`);
+      }
+
+      const nowMs = Date.now();
+      const payload = JSON.stringify({
+        pid: process.pid,
+        lockToken,
+        createdAtMs: nowMs,
+        createdAtIso: new Date(nowMs).toISOString(),
+      });
+
+      try {
+        const fd = fs.openSync(
+          lockPath,
+          fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0),
+          0o600
+        );
+        try {
+          fs.writeSync(fd, payload, null, 'utf8');
+          fs.fsyncSync(fd);
+        } finally {
+          fs.closeSync(fd);
+        }
+        if (process.platform !== 'win32') {
+          fs.chmodSync(lockPath, 0o600);
+        }
+        return {
+          lockPath,
+          lockToken,
+          release() {
+            try {
+              const st = assertNotSymlink(lockPath, '削除ジャーナル排他ロック');
+              if (!st || !st.isFile()) {
+                return false;
+              }
+              try {
+                const cur = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+                if (!cur || cur.lockToken !== lockToken) {
+                  return false;
+                }
+              } catch {
+                return false;
+              }
+              fs.unlinkSync(lockPath);
+              return true;
+            } catch (err) {
+              if (err && err.code === 'ENOENT') {
+                return false;
+              }
+              throw err;
+            }
+          },
+        };
+      } catch (err) {
+        if (!err || (err.code !== 'EEXIST' && !(process.platform === 'win32' && err.code === 'EPERM'))) {
+          throw err;
+        }
+
+        let lockJustDisappeared = false;
+        let staleLockDetected = false;
+        try {
+          const st = fs.lstatSync(lockPath);
+          if (st.isSymbolicLink() || !st.isFile()) {
+            throw new Error(`削除ジャーナル排他ロックが通常ファイルではありません: ${lockPath}`);
+          }
+          let lockCreatedAtMs = Number(st.mtimeMs);
+          try {
+            const meta = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+            if (Number.isFinite(Number(meta?.createdAtMs))) {
+              lockCreatedAtMs = Number(meta.createdAtMs);
+            }
+          } catch {
+            // 読取不能または書込途中ロックは mtime 基準で扱い直ちに古ロック回収しない
+          }
+          staleLockDetected = Date.now() - lockCreatedAtMs > lockStaleMs;
+        } catch (statErr) {
+          if (statErr && statErr.code === 'ENOENT') {
+            lockJustDisappeared = true;
+          } else {
+            throw statErr;
+          }
+        }
+
+        if (staleLockDetected && !reapedStaleOnce) {
+          reapedStaleOnce = true;
+          try {
+            fs.unlinkSync(lockPath);
+            continue;
+          } catch {
+            // 競合で先に解放・更新された場合は通常リトライへ進む
+          }
+        }
+
+        const elapsedMs = Date.now() - startedAtMs;
+        if (!lockJustDisappeared && elapsedMs >= lockWaitTimeoutMs) {
+          throw new MediaJournalLockBusyError(
+            `削除ジャーナル書込排他ロックの待機上限 (${lockWaitTimeoutMs}ms) を超過しました: ${lockPath}`
+          );
+        }
+        sleepSyncMs(lockJustDisappeared ? 5 : Math.min(25, Math.max(5, lockWaitTimeoutMs - elapsedMs)));
+      }
+    }
+  }
+
+  function withWriteLock(fn) {
+    const lock = acquireWriteLock();
+    try {
+      return fn();
+    } finally {
+      lock.release();
+    }
   }
 
   function appendLineNoFollow(targetPath, lineText) {
@@ -820,7 +977,7 @@ function createMediaDeleteJournal(options = {}) {
     }
   }
 
-  function ensureInitialized({ mediaEnv = configuredMediaEnv, nowIso = new Date().toISOString() } = {}) {
+  function ensureInitializedUnlocked({ mediaEnv = configuredMediaEnv, nowIso = new Date().toISOString() } = {}) {
     const cleanEnv = validateMediaEnvName(mediaEnv);
     const current = parseAndInspectJournalFile(journalPath, { expectedMediaEnv: cleanEnv });
     if (!current.exists || current.sizeBytes === 0) {
@@ -837,18 +994,60 @@ function createMediaDeleteJournal(options = {}) {
     return current;
   }
 
+  function ensureInitialized(params = {}) {
+    return withWriteLock(() => ensureInitializedUnlocked(params));
+  }
+
   function inspect({ expectedMediaEnv = null } = {}) {
     return parseAndInspectJournalFile(journalPath, {
       expectedMediaEnv: expectedMediaEnv ? validateMediaEnvName(expectedMediaEnv) : null,
     });
   }
 
+  function snapshotToFile(destPath, { expectedMediaEnv = configuredMediaEnv } = {}) {
+    const cleanEnv = validateMediaEnvName(expectedMediaEnv);
+    const cleanDest = path.resolve(String(destPath || ''));
+    if (isSameFilePath(cleanDest, journalPath) || isSameFilePath(cleanDest, lockPath)) {
+      throw new Error('削除ジャーナルのスナップショット先に同一パスは指定できません。');
+    }
+    assertNotSymlink(cleanDest, 'コピー先削除ジャーナル');
+    ensureSecureAuditDirectory(cleanDest, 'コピー先監査');
+
+    return withWriteLock(() => {
+      const info = parseAndInspectJournalFile(journalPath, { expectedMediaEnv: cleanEnv });
+      if (!info.exists || info.formatVersion !== JOURNAL_SCHEMA_VERSION) {
+        throw new Error('有効な v2 削除ジャーナルが存在しないためスナップショットを取得できません。');
+      }
+      const rawRes = readJournalFileRawNoFollow(journalPath);
+      if (!rawRes) {
+        throw new Error('削除ジャーナルの読取りに失敗しました。');
+      }
+      const fd = fs.openSync(
+        cleanDest,
+        fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW || 0),
+        0o600
+      );
+      try {
+        fs.writeSync(fd, rawRes.buf, 0, rawRes.buf.length, null);
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      if (process.platform !== 'win32') {
+        fs.chmodSync(cleanDest, 0o600);
+      }
+      return info;
+    });
+  }
+
   return {
     journalPath,
+    lockPath,
     mirrorPath,
     mediaEnv: configuredMediaEnv,
     ensureInitialized,
     inspect,
+    snapshotToFile,
 
     appendEntry({
       action,
@@ -875,58 +1074,60 @@ function createMediaDeleteJournal(options = {}) {
         throw new Error('削除ジャーナルに outboxId を指定する場合は一意な eventId (UUID) の指定が必須です。');
       }
 
-      const current = ensureInitialized({ mediaEnv: cleanEnv, nowIso: deletedAt });
+      return withWriteLock(() => {
+        const current = ensureInitializedUnlocked({ mediaEnv: cleanEnv, nowIso: deletedAt });
 
-      // 不変 UUID (event_id) による重複排除（既記録なら削除ペイロード完全一致を検証してから既存記録を返す）
-      if (cleanEventId !== null) {
-        const existingEntry = current.entries.find((e) => e.event_id === cleanEventId);
-        if (existingEntry) {
-          const candidateRow = buildDeleteRow({
-            seq: 1,
-            prevSha256: ZERO_HASH_64,
-            outboxId: cleanOutboxId,
-            eventId: cleanEventId,
-            mediaEnv: cleanEnv,
-            deletedAt,
-            action,
-            threadId,
-            threadCreatedAt,
-            postIds,
-            postRefs,
-            assets,
-          });
-          const existingSig = canonicalJson(extractDeletePayloadForComparison(existingEntry));
-          const candidateSig = canonicalJson(extractDeletePayloadForComparison(candidateRow));
-          if (existingSig !== candidateSig) {
-            throw new Error(
-              `既存の event_id=${cleanEventId} と削除ペイロードが一致しません（改ざんまたは衝突）。`
-            );
+        // 不変 UUID (event_id) による重複排除（既記録なら削除ペイロード完全一致を検証してから既存記録を返す）
+        if (cleanEventId !== null) {
+          const existingEntry = current.entries.find((e) => e.event_id === cleanEventId);
+          if (existingEntry) {
+            const candidateRow = buildDeleteRow({
+              seq: 1,
+              prevSha256: ZERO_HASH_64,
+              outboxId: cleanOutboxId,
+              eventId: cleanEventId,
+              mediaEnv: cleanEnv,
+              deletedAt,
+              action,
+              threadId,
+              threadCreatedAt,
+              postIds,
+              postRefs,
+              assets,
+            });
+            const existingSig = canonicalJson(extractDeletePayloadForComparison(existingEntry));
+            const candidateSig = canonicalJson(extractDeletePayloadForComparison(candidateRow));
+            if (existingSig !== candidateSig) {
+              throw new Error(
+                `既存の event_id=${cleanEventId} と削除ペイロードが一致しません（改ざんまたは衝突）。`
+              );
+            }
+            syncMirrorFromMain(current);
+            return existingEntry;
           }
-          syncMirrorFromMain(current);
-          return existingEntry;
         }
-      }
 
-      const nextSeq = current.lastSeq + 1;
-      const newRow = buildDeleteRow({
-        seq: nextSeq,
-        prevSha256: current.lastEntrySha256,
-        outboxId: cleanOutboxId,
-        eventId: cleanEventId,
-        mediaEnv: cleanEnv,
-        deletedAt,
-        action,
-        threadId,
-        threadCreatedAt,
-        postIds,
-        postRefs,
-        assets,
+        const nextSeq = current.lastSeq + 1;
+        const newRow = buildDeleteRow({
+          seq: nextSeq,
+          prevSha256: current.lastEntrySha256,
+          outboxId: cleanOutboxId,
+          eventId: cleanEventId,
+          mediaEnv: cleanEnv,
+          deletedAt,
+          action,
+          threadId,
+          threadCreatedAt,
+          postIds,
+          postRefs,
+          assets,
+        });
+
+        appendLineNoFollow(journalPath, `${JSON.stringify(newRow)}\n`);
+        const updatedInfo = parseAndInspectJournalFile(journalPath, { expectedMediaEnv: cleanEnv });
+        syncMirrorFromMain(updatedInfo);
+        return newRow;
       });
-
-      appendLineNoFollow(journalPath, `${JSON.stringify(newRow)}\n`);
-      const updatedInfo = parseAndInspectJournalFile(journalPath, { expectedMediaEnv: cleanEnv });
-      syncMirrorFromMain(updatedInfo);
-      return newRow;
     },
 
     readEntries({ sinceIso = null, expectedMediaEnv = null } = {}) {
@@ -1038,7 +1239,9 @@ module.exports = {
   DEFAULT_DELETE_JOURNAL_PATH,
   JOURNAL_SCHEMA_VERSION_V1,
   JOURNAL_SCHEMA_VERSION,
+  JOURNAL_LOCK_SUFFIX,
   ZERO_HASH_64,
+  MediaJournalLockBusyError,
   computeEntrySha256,
   assertJournalChainExtendsBaseline,
   parseAndInspectJournalFile,

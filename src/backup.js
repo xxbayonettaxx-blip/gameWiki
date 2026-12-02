@@ -42,6 +42,7 @@ const BACKUP_ENV_FILENAME = '.backup-env.json';
 const BACKUP_OUTPUT_LOCK_FILENAME = '.backup-output.lock';
 const DEFAULT_OUTPUT_LOCK_STALE_MS = 30 * 60 * 1000;
 const RESTORE_PENDING_CLEANUP_FILENAME = '.restore-pending-cleanup.json';
+const OWN_BACKUP_ATOMIC_TMP_RE = /^\.(?:current\.json|\.backup-env\.json)\.tmp-\d+-\d+-[0-9a-f]{8}$/;
 const EXPECTED_SCHEMA_V5 = 5;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const ISO_UTC_MS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
@@ -286,6 +287,7 @@ function assertBackupOutputDirOwnership(bundleBaseDir, expectedMediaEnv) {
       hasEnvMarker: false,
       hasPointer: false,
       confirmedEnv: null,
+      orphanedAtomicTmpFiles: [],
     };
   }
   if (!baseStat.isDirectory()) {
@@ -300,12 +302,24 @@ function assertBackupOutputDirOwnership(bundleBaseDir, expectedMediaEnv) {
     'latest',
   ]);
   const topEntries = fs.readdirSync(resolvedBase, { withFileTypes: true });
+  const orphanedAtomicTmpFiles = [];
   let meaningfulTopCount = 0;
   for (const entry of topEntries) {
     if (entry.name === BACKUP_OUTPUT_LOCK_FILENAME) {
       continue;
     }
     meaningfulTopCount += 1;
+    if (OWN_BACKUP_ATOMIC_TMP_RE.test(entry.name)) {
+      const tmpFullPath = path.join(resolvedBase, entry.name);
+      const tmpStat = assertNotSymlinkPath(tmpFullPath, `バックアップ一時ファイル (${entry.name})`);
+      if (!tmpStat || !tmpStat.isFile()) {
+        throw new Error(
+          `バックアップ出力先 (${resolvedBase}) に不正な孤立一時エントリ (${entry.name}) が存在するため安全のため中断しました。`
+        );
+      }
+      orphanedAtomicTmpFiles.push(tmpFullPath);
+      continue;
+    }
     if (!allowedTopNames.has(entry.name)) {
       throw new Error(
         `バックアップ出力先 (${resolvedBase}) に用途不明または別用途のエントリ (${entry.name}) が存在するため安全のため中断しました。専用ディレクトリを指定してください。`
@@ -319,6 +333,7 @@ function assertBackupOutputDirOwnership(bundleBaseDir, expectedMediaEnv) {
       hasEnvMarker: false,
       hasPointer: false,
       confirmedEnv: null,
+      orphanedAtomicTmpFiles: [],
     };
   }
 
@@ -437,6 +452,7 @@ function assertBackupOutputDirOwnership(bundleBaseDir, expectedMediaEnv) {
     hasEnvMarker,
     hasPointer,
     confirmedEnv: cleanExpected,
+    orphanedAtomicTmpFiles,
   };
 }
 
@@ -1354,8 +1370,6 @@ function runIntegratedBackup(options = {}) {
     mirrorPath: mirrorJournalPath,
   });
 
-  // 0. 削除ジャーナル初期化＋未転記 Outbox の事前チェックとフラッシュ（P1-3 fail-closed）
-  liveJournal.ensureInitialized({ mediaEnv, nowIso: backupCreatedAt });
   function ensureOutboxFlushedOrThrow() {
     let probeOutboxCount = 0;
     const roProbe = new DatabaseSync(srcPath, { readOnly: true });
@@ -1389,7 +1403,6 @@ function runIntegratedBackup(options = {}) {
       }
     }
   }
-  ensureOutboxFlushedOrThrow();
 
   ensureSecureDir(bundleBaseDir, 0o700);
   const outputLock = acquireBackupOutputLock(bundleBaseDir, {
@@ -1408,8 +1421,26 @@ function runIntegratedBackup(options = {}) {
   let lockInfo;
 
   try {
-    // ロック取得後の再検証（TOCTOU 防止）＋所有環境マーカー確立
+    // ロック取得後の再検証（TOCTOU 防止）・孤立一時ファイル回収・所有環境マーカー確立
     const postLockOwnership = assertBackupOutputDirOwnership(bundleBaseDir, mediaEnv);
+    for (const tmpFilePath of postLockOwnership.orphanedAtomicTmpFiles || []) {
+      try {
+        const tmpStat = assertNotSymlinkPath(tmpFilePath, '孤立一時ファイル');
+        if (tmpStat && tmpStat.isFile()) {
+          fs.rmSync(tmpFilePath, { force: true });
+        }
+      } catch (tmpErr) {
+        const errMsg = String(tmpErr?.message || tmpErr || 'TMP_CLEANUP_FAILED').slice(0, 300);
+        cleanupWarnings.push({
+          path: tmpFilePath,
+          kind: 'orphaned_atomic_tmp',
+          error: errMsg,
+        });
+        console.warn(
+          `[BACKUP] [CLEANUP_WARN] 孤立一時ファイルの回収に失敗しました: ${tmpFilePath} (${errMsg})`
+        );
+      }
+    }
     if (!postLockOwnership.hasEnvMarker) {
       writeFileAtomicSecure(
         path.join(bundleBaseDir, BACKUP_ENV_FILENAME),
@@ -1425,6 +1456,10 @@ function runIntegratedBackup(options = {}) {
         0o600
       );
     }
+
+    // 0. 出力先ロック配下で削除ジャーナル初期化＋未転記 Outbox の事前チェックとフラッシュ（P1 直列化）
+    liveJournal.ensureInitialized({ mediaEnv, nowIso: backupCreatedAt });
+    ensureOutboxFlushedOrThrow();
 
     const generationsDir = path.join(bundleBaseDir, 'generations');
     ensureSecureDir(generationsDir, 0o700);
@@ -1518,11 +1553,13 @@ function runIntegratedBackup(options = {}) {
       });
     }
 
-    // 3. 削除ジャーナル（v2 ヘッダ＋連鎖含む）を検査・同封（常に included=true）
-    const liveJournalInfo = liveJournal.inspect({ expectedMediaEnv: mediaEnv });
-    if (!liveJournalInfo.exists || liveJournalInfo.formatVersion !== JOURNAL_SCHEMA_VERSION) {
-      throw new Error('有効な v2 削除ジャーナルが存在しないため統合バックアップを中断しました。');
-    }
+    // 3. 削除ジャーナル（v2 ヘッダ＋連鎖含む）を主記録ロック下で一貫スナップショット取得・同封（常に included=true）
+    const stagingAuditDir = path.join(stagingDir, 'audit');
+    ensureSecureDir(stagingAuditDir, 0o700);
+    const stagingJournalPath = path.join(stagingAuditDir, 'media_delete_journal.jsonl');
+    const liveJournalInfo = liveJournal.snapshotToFile(stagingJournalPath, {
+      expectedMediaEnv: mediaEnv,
+    });
     if (snapInfo.pendingOutboxEvents && snapInfo.pendingOutboxEvents.length > 0) {
       const recordedEventIds = new Set(
         liveJournalInfo.entries.map((e) => e.event_id).filter((eid) => eid !== null)
@@ -1541,14 +1578,6 @@ function runIntegratedBackup(options = {}) {
           );
         }
       }
-    }
-
-    const stagingAuditDir = path.join(stagingDir, 'audit');
-    ensureSecureDir(stagingAuditDir, 0o700);
-    const stagingJournalPath = path.join(stagingAuditDir, 'media_delete_journal.jsonl');
-    fs.copyFileSync(journalPath, stagingJournalPath);
-    if (process.platform !== 'win32') {
-      fs.chmodSync(stagingJournalPath, 0o600);
     }
     const stJStat = fs.statSync(stagingJournalPath);
     const journalMeta = {

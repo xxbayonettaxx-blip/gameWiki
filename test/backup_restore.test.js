@@ -18,7 +18,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
 const { DatabaseSync } = require('node:sqlite');
 const sharp = require('sharp');
 
@@ -34,6 +34,8 @@ const {
 const { createLocalStorageAdapter } = require('../src/storage');
 const { createImageQueue, runMediaGc } = require('../src/media');
 const {
+  JOURNAL_LOCK_SUFFIX,
+  MediaJournalLockBusyError,
   createMediaDeleteJournal,
   flushDeleteJournalOutbox,
   parseAndInspectJournalFile,
@@ -2578,4 +2580,455 @@ test('Phase 3-4 Codex3 P2-4: cleanupPendingRestoreArtifacts が環境外の退�
   // 環境B側・環境A本体DBは無傷
   assert.equal(fs.readFileSync(envADbPath, 'utf8'), 'ENV_A_LIVE_DB');
   assert.equal(fs.existsSync(path.join(foreignEnvBAssetsPrev, 'b.webp')), true);
+});
+
+test('Phase 3-4 Codex4 P1: 複数プロセスによる未転記削除記録の並行フラッシュ・連続削除追記を主記録ロックで直列化し、ロック競合と古ロック回収も正しく動作すること', async (t) => {
+  const sharedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'basic-board-c4p1-'));
+  const mirrorPath = path.join(sharedRoot, 'mirror_audit', 'media_delete_journal.jsonl');
+  let env = null;
+  let envStopped = false;
+  let checkDb = null;
+  let restoredDb = null;
+  t.after(async () => {
+    if (checkDb) checkDb.close();
+    if (restoredDb) restoredDb.close();
+    if (env && !envStopped) await env.stop({ cleanupDir: false });
+    fs.rmSync(sharedRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  function spawnNodeInline(scriptBody, args = []) {
+    return new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['-e', scriptBody, ...args], {
+        cwd: PROJECT_ROOT,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (chunk) => {
+        stdout += chunk.toString('utf8');
+      });
+      child.stderr.on('data', (chunk) => {
+        stderr += chunk.toString('utf8');
+      });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        resolve({ code, stdout, stderr });
+      });
+    });
+  }
+
+  // 1. 単体検証: アクティブ .lock 待機タイムアウトで MediaJournalLockBusyError、古ロック超過で自動回収成功
+  const lockTestJournalPath = path.join(sharedRoot, 'unit_lock', 'media_delete_journal.jsonl');
+  fs.mkdirSync(path.dirname(lockTestJournalPath), { recursive: true });
+  const activeLockPath = `${lockTestJournalPath}${JOURNAL_LOCK_SUFFIX}`;
+  fs.writeFileSync(
+    activeLockPath,
+    JSON.stringify({
+      pid: 999999,
+      lockToken: 'active-token',
+      createdAtMs: Date.now(),
+      createdAtIso: new Date().toISOString(),
+    })
+  );
+  const shortWaitJournal = createMediaDeleteJournal({
+    journalPath: lockTestJournalPath,
+    mediaEnv: 'test',
+    lockWaitTimeoutMs: 80,
+    lockStaleMs: 60 * 1000,
+  });
+  assert.throws(
+    () =>
+      shortWaitJournal.appendEntry({
+        action: 'admin_delete_post',
+        deletedAt: '2026-12-02T10:00:00.000Z',
+        threadId: 1,
+        postIds: [1],
+        postRefs: [{ id: 1, thread_id: 1, created_at: '2026-12-02T09:50:00Z' }],
+        assets: [],
+        outboxId: 1,
+        eventId: crypto.randomUUID(),
+      }),
+    (err) => err instanceof MediaJournalLockBusyError && err.code === 'MEDIA_JOURNAL_LOCK_BUSY'
+  );
+
+  // 古ロック (createdAtMs が lockStaleMs 超過) は自動回収して追記・ロック解放できること
+  fs.writeFileSync(
+    activeLockPath,
+    JSON.stringify({
+      pid: 999998,
+      lockToken: 'stale-token',
+      createdAtMs: Date.now() - 5000,
+      createdAtIso: new Date(Date.now() - 5000).toISOString(),
+    })
+  );
+  const staleReapJournal = createMediaDeleteJournal({
+    journalPath: lockTestJournalPath,
+    mediaEnv: 'test',
+    lockWaitTimeoutMs: 500,
+    lockStaleMs: 50,
+  });
+  staleReapJournal.appendEntry({
+    action: 'admin_delete_post',
+    deletedAt: '2026-12-02T10:00:00.000Z',
+    threadId: 1,
+    postIds: [1],
+    postRefs: [{ id: 1, thread_id: 1, created_at: '2026-12-02T09:50:00Z' }],
+    assets: [],
+    outboxId: 1,
+    eventId: crypto.randomUUID(),
+  });
+  assert.equal(staleReapJournal.readEntries().length, 1);
+  assert.equal(fs.existsSync(activeLockPath), false);
+
+  // 2. 実マルチプロセス並行試験: Gen1 取得後、未転記 Outbox が 1 件ある状態で
+  //    OS 子プロセス A (定期Outboxフラッシュ相当) と OS 子プロセス B (統合バックアップ) を同時実行
+  env = await createIsolatedEnvironment({
+    rootDir: path.join(sharedRoot, 'multi_proc_env'),
+    mediaEnv: 'test',
+    mirrorJournalPath: mirrorPath,
+    initialNowMs: Date.parse('2026-12-02T10:00:00.000Z'),
+  });
+  const alice = env.createSession({ username: 'c4p1_alice', role: 'user' });
+  const admin = env.createSession({ username: 'c4p1_admin', role: 'admin' });
+
+  const item1 = await env.uploadAndPost(alice.cookie, {
+    threadId: 1,
+    content: 'C4P1_投稿1_並列転記対象',
+    rgb: { r: 220, g: 70, b: 70 },
+  });
+  const item2 = await env.uploadAndPost(alice.cookie, {
+    threadId: 1,
+    content: 'C4P1_投稿2_並列削除対象',
+    rgb: { r: 70, g: 220, b: 70 },
+  });
+  const item3 = await env.uploadAndPost(alice.cookie, {
+    threadId: 1,
+    content: 'C4P1_投稿3_並列削除対象',
+    rgb: { r: 70, g: 70, b: 220 },
+  });
+
+  const gen1Copy = path.join(sharedRoot, 'gen1_snap');
+  const gen1 = runIntegratedBackup({
+    srcPath: env.dbPath,
+    bundleBaseDir: env.bundleBaseDir,
+    assetsDir: env.assetsDir,
+    mediaEnv: 'test',
+    journalPath: env.journalPath,
+    mirrorJournalPath: mirrorPath,
+    nowIso: '2026-12-02T10:01:00.000Z',
+  });
+  copyDirRecursiveSync(gen1.bundleDir, gen1Copy);
+  const savedSeq0Journal = fs.readFileSync(env.journalPath);
+
+  // 一時障害を作って投稿 1 の削除 Outbox を未転記状態で DB に積む
+  fs.rmSync(env.journalPath, { force: true });
+  fs.mkdirSync(env.journalPath, { recursive: true });
+  env.setNowIso('2026-12-02T10:02:00.000Z');
+  assert.equal(
+    (
+      await fetch(`${env.baseUrl}/api/admin/posts/${item1.post.id}/delete`, {
+        method: 'POST',
+        headers: { Origin: env.baseUrl, Cookie: admin.cookie, 'Content-Type': 'application/json' },
+        body: '{}',
+      })
+    ).status,
+    200
+  );
+  assert.equal(env.db.countPendingDeleteJournalOutbox(), 1);
+  await env.stop({ cleanupDir: false });
+  envStopped = true;
+
+  // ジャーナルファイルを seq=0 に復旧し、子プロセス A (フラッシュ) と子プロセス B (統合バックアップ) を同時起動
+  fs.rmdirSync(env.journalPath);
+  fs.writeFileSync(env.journalPath, savedSeq0Journal);
+
+  const flushWorkerScript = `
+    const { createBoardDb } = require('./src/db');
+    const { createMediaDeleteJournal, flushDeleteJournalOutbox } = require('./src/media_journal');
+    const [dbPath, journalPath, mirrorPath, nowIso] = process.argv.slice(1);
+    const db = createBoardDb({ dbPath });
+    try {
+      const journal = createMediaDeleteJournal({ journalPath, mediaEnv: 'test', mirrorPath });
+      const res = flushDeleteJournalOutbox({ db, journal, nowIso, throwOnError: true });
+      console.log(JSON.stringify(res));
+    } finally {
+      db.close();
+    }
+  `;
+  const backupWorkerScript = `
+    const { runIntegratedBackup } = require('./src/backup');
+    const [srcPath, bundleBaseDir, assetsDir, journalPath, mirrorPath, nowIso] = process.argv.slice(1);
+    const res = runIntegratedBackup({
+      srcPath, bundleBaseDir, assetsDir, mediaEnv: 'test',
+      journalPath, mirrorJournalPath: mirrorPath, nowIso,
+    });
+    console.log(JSON.stringify({ success: res.success, entries: res.manifest.journal.entries_count }));
+  `;
+
+  const [resFlushProc, resBakProc] = await Promise.all([
+    spawnNodeInline(flushWorkerScript, [
+      env.dbPath,
+      env.journalPath,
+      mirrorPath,
+      '2026-12-02T10:03:00.000Z',
+    ]),
+    spawnNodeInline(backupWorkerScript, [
+      env.dbPath,
+      env.bundleBaseDir,
+      env.assetsDir,
+      env.journalPath,
+      mirrorPath,
+      '2026-12-02T10:03:05.000Z',
+    ]),
+  ]);
+  assert.equal(resFlushProc.code, 0, `flush stderr=${resFlushProc.stderr}`);
+  assert.equal(resBakProc.code, 0, `backup stderr=${resBakProc.stderr}`);
+
+  const infoAfterRace1 = parseAndInspectJournalFile(env.journalPath, { expectedMediaEnv: 'test' });
+  const mirrorAfterRace1 = parseAndInspectJournalFile(mirrorPath, { expectedMediaEnv: 'test' });
+  assert.equal(infoAfterRace1.entriesCount, 1);
+  assert.equal(infoAfterRace1.lastSeq, 1);
+  assert.equal(mirrorAfterRace1.lastEntrySha256, infoAfterRace1.lastEntrySha256);
+
+  // 3. さらに別の 2 投稿 (item2 / item3) の削除＋転記を 2 本の OS 子プロセスで同時実行しても連番が衝突しないこと
+  const deleteAndFlushScript = `
+    const { createBoardDb } = require('./src/db');
+    const { createMediaDeleteJournal, flushDeleteJournalOutbox } = require('./src/media_journal');
+    const [dbPath, journalPath, mirrorPath, postIdStr, nowIso] = process.argv.slice(1);
+    const db = createBoardDb({ dbPath });
+    try {
+      db.softDeletePost(Number(postIdStr), { nowIso, journalAction: 'admin_delete_post' });
+      const journal = createMediaDeleteJournal({ journalPath, mediaEnv: 'test', mirrorPath });
+      const res = flushDeleteJournalOutbox({ db, journal, nowIso, throwOnError: true });
+      console.log(JSON.stringify(res));
+    } finally {
+      db.close();
+    }
+  `;
+
+  const [delProc2, delProc3] = await Promise.all([
+    spawnNodeInline(deleteAndFlushScript, [
+      env.dbPath,
+      env.journalPath,
+      mirrorPath,
+      String(item2.post.id),
+      '2026-12-02T10:04:00.000Z',
+    ]),
+    spawnNodeInline(deleteAndFlushScript, [
+      env.dbPath,
+      env.journalPath,
+      mirrorPath,
+      String(item3.post.id),
+      '2026-12-02T10:04:05.000Z',
+    ]),
+  ]);
+  assert.equal(delProc2.code, 0, `del2 stderr=${delProc2.stderr}`);
+  assert.equal(delProc3.code, 0, `del3 stderr=${delProc3.stderr}`);
+
+  checkDb = createBoardDb({ dbPath: env.dbPath });
+  assert.equal(checkDb.countPendingDeleteJournalOutbox(), 0);
+  checkDb.close();
+  checkDb = null;
+
+  const infoAfterRace2 = parseAndInspectJournalFile(env.journalPath, { expectedMediaEnv: 'test' });
+  const mirrorAfterRace2 = parseAndInspectJournalFile(mirrorPath, { expectedMediaEnv: 'test' });
+  assert.equal(infoAfterRace2.entriesCount, 3);
+  assert.equal(infoAfterRace2.lastSeq, 3);
+  assert.equal(mirrorAfterRace2.lastEntrySha256, infoAfterRace2.lastEntrySha256);
+  assert.equal(fs.existsSync(`${env.journalPath}${JOURNAL_LOCK_SUFFIX}`), false);
+
+  // 4. 次の通常バックアップおよび Gen1 からの復元が成功し、3投稿すべて非公開・画像404になること
+  const nextBak = runIntegratedBackup({
+    srcPath: env.dbPath,
+    bundleBaseDir: env.bundleBaseDir,
+    assetsDir: env.assetsDir,
+    mediaEnv: 'test',
+    journalPath: env.journalPath,
+    mirrorJournalPath: mirrorPath,
+    nowIso: '2026-12-02T10:05:00.000Z',
+  });
+  assert.equal(nextBak.success, true);
+  assert.equal(nextBak.manifest.journal.entries_count, 3);
+
+  const restoreRes = restoreIntegratedBackup({
+    bundleDir: gen1Copy,
+    destDbPath: env.dbPath,
+    destAssetsDir: env.assetsDir,
+    journalPath: env.journalPath,
+    mirrorJournalPath: mirrorPath,
+    expectedMediaEnv: 'test',
+    nowIso: '2026-12-02T10:06:00.000Z',
+  });
+  assert.equal(restoreRes.replayedSoftDeletedPosts, 3);
+
+  restoredDb = createBoardDb({ dbPath: env.dbPath });
+  const detail = restoredDb.getThreadDetail(1);
+  assert.equal(detail.posts.find((p) => p.id === item1.post.id).is_deleted, 1);
+  assert.equal(detail.posts.find((p) => p.id === item2.post.id).is_deleted, 1);
+  assert.equal(detail.posts.find((p) => p.id === item3.post.id).is_deleted, 1);
+  assert.equal(restoredDb.getDeliverableMediaVariant({ assetId: item1.assetId, variant: 'sm' }), null);
+  assert.equal(restoredDb.getDeliverableMediaVariant({ assetId: item2.assetId, variant: 'sm' }), null);
+  assert.equal(restoredDb.getDeliverableMediaVariant({ assetId: item3.assetId, variant: 'sm' }), null);
+});
+
+test('Phase 3-4 Codex4 P2: ポインタ置換途中の厳密な孤立一時ファイルを所有確認後に自動回収し、未知ファイル・所有不明・異環境の拒否は維持すること', async (t) => {
+  const sharedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'basic-board-c4p2-'));
+  let envTest = null;
+  let envProd = null;
+  t.after(async () => {
+    if (envTest) await envTest.stop({ cleanupDir: false });
+    if (envProd) await envProd.stop({ cleanupDir: false });
+    fs.rmSync(sharedRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  envTest = await createIsolatedEnvironment({
+    rootDir: path.join(sharedRoot, 'test_env'),
+    mediaEnv: 'test',
+    initialNowMs: Date.parse('2026-12-02T11:00:00.000Z'),
+  });
+  const alice = envTest.createSession({ username: 'c4p2_test', role: 'user' });
+  await envTest.uploadAndPost(alice.cookie, {
+    threadId: 1,
+    content: 'C4P2_テスト基準投稿',
+    rgb: { r: 30, g: 140, b: 200 },
+  });
+
+  const gen1 = runIntegratedBackup({
+    srcPath: envTest.dbPath,
+    bundleBaseDir: envTest.bundleBaseDir,
+    assetsDir: envTest.assetsDir,
+    mediaEnv: 'test',
+    journalPath: envTest.journalPath,
+    nowIso: '2026-12-02T11:01:00.000Z',
+  });
+
+  // 1. writeFileAtomicSecure と同一命名の孤立一時ファイル (current.json / .backup-env.json 由来) を残置
+  const orphanPtrTmp = path.join(
+    envTest.bundleBaseDir,
+    `.current.json.tmp-99999-${Date.now()}-a1b2c3d4`
+  );
+  const orphanEnvTmp = path.join(
+    envTest.bundleBaseDir,
+    `..backup-env.json.tmp-99999-${Date.now() + 1}-deadbeef`
+  );
+  fs.writeFileSync(orphanPtrTmp, '{"partial":true');
+  fs.writeFileSync(orphanEnvTmp, '{"partial":true');
+
+  // 同一環境 test で次回の統合バックアップを実行すると、孤立一時ファイルを回収して成功すること
+  await envTest.uploadAndPost(alice.cookie, {
+    threadId: 1,
+    content: 'C4P2_テスト追加投稿',
+    rgb: { r: 200, g: 140, b: 30 },
+  });
+  const gen2 = runIntegratedBackup({
+    srcPath: envTest.dbPath,
+    bundleBaseDir: envTest.bundleBaseDir,
+    assetsDir: envTest.assetsDir,
+    mediaEnv: 'test',
+    journalPath: envTest.journalPath,
+    nowIso: '2026-12-02T11:02:00.000Z',
+  });
+  assert.equal(gen2.success, true);
+  assert.notEqual(gen2.generationId, gen1.generationId);
+  assert.equal(fs.existsSync(orphanPtrTmp), false);
+  assert.equal(fs.existsSync(orphanEnvTmp), false);
+  assert.deepEqual(
+    fs.readdirSync(envTest.bundleBaseDir).sort(),
+    [BACKUP_ENV_FILENAME, 'current.json', 'generations']
+  );
+  assert.equal(resolveLatestBackupBundleDir(envTest.bundleBaseDir, { expectedMediaEnv: 'test' }), gen2.bundleDir);
+  assert.equal(verifyIntegratedBackupBundle(envTest.bundleBaseDir, { expectedMediaEnv: 'test' }).valid, true);
+
+  // 2. 厳密命名に合わない一時風ファイルや未知ファイルは引き続き拒否し、Gen2 を保持すること
+  const invalidTmpName = path.join(envTest.bundleBaseDir, '.current.json.tmp-bad');
+  fs.writeFileSync(invalidTmpName, 'stray');
+  assert.throws(
+    () =>
+      runIntegratedBackup({
+        srcPath: envTest.dbPath,
+        bundleBaseDir: envTest.bundleBaseDir,
+        assetsDir: envTest.assetsDir,
+        mediaEnv: 'test',
+        journalPath: envTest.journalPath,
+        nowIso: '2026-12-02T11:03:00.000Z',
+      }),
+    /用途不明/
+  );
+  assert.equal(resolveLatestBackupBundleDir(envTest.bundleBaseDir, { expectedMediaEnv: 'test' }), gen2.bundleDir);
+  fs.rmSync(invalidTmpName, { force: true });
+
+  const unknownFile = path.join(envTest.bundleBaseDir, 'stray.txt');
+  fs.writeFileSync(unknownFile, 'stray');
+  assert.throws(
+    () =>
+      runIntegratedBackup({
+        srcPath: envTest.dbPath,
+        bundleBaseDir: envTest.bundleBaseDir,
+        assetsDir: envTest.assetsDir,
+        mediaEnv: 'test',
+        journalPath: envTest.journalPath,
+        nowIso: '2026-12-02T11:04:00.000Z',
+      }),
+    /用途不明/
+  );
+  fs.rmSync(unknownFile, { force: true });
+
+  // 3. 孤立一時ファイルのみが存在し所有環境を判別できないディレクトリは引き続き拒否＋無削除であること
+  const ambiguousDir = path.join(sharedRoot, 'ambiguous_only_tmp');
+  fs.mkdirSync(ambiguousDir, { recursive: true });
+  const ambiguousTmp = path.join(ambiguousDir, `.current.json.tmp-88888-${Date.now()}-1234abcd`);
+  fs.writeFileSync(ambiguousTmp, 'partial');
+  assert.throws(
+    () =>
+      runIntegratedBackup({
+        srcPath: envTest.dbPath,
+        bundleBaseDir: ambiguousDir,
+        assetsDir: envTest.assetsDir,
+        mediaEnv: 'test',
+        journalPath: envTest.journalPath,
+        nowIso: '2026-12-02T11:05:00.000Z',
+      }),
+    /所有環境を判別できない/
+  );
+  assert.equal(fs.existsSync(ambiguousTmp), true);
+
+  // 4. prod 出力先に孤立一時ファイルがある状態で test が指定されても拒否＋prod 側無変更であること
+  envProd = await createIsolatedEnvironment({
+    rootDir: path.join(sharedRoot, 'prod_env'),
+    mediaEnv: 'prod',
+    initialNowMs: Date.parse('2026-12-02T11:00:00.000Z'),
+  });
+  const prodUser = envProd.createSession({ username: 'c4p2_prod', role: 'user' });
+  await envProd.uploadAndPost(prodUser.cookie, {
+    threadId: 1,
+    content: 'C4P2_本番保護投稿',
+    rgb: { r: 220, g: 40, b: 40 },
+  });
+  const prodGen1 = runIntegratedBackup({
+    srcPath: envProd.dbPath,
+    bundleBaseDir: envProd.bundleBaseDir,
+    assetsDir: envProd.assetsDir,
+    mediaEnv: 'prod',
+    journalPath: envProd.journalPath,
+    nowIso: '2026-12-02T11:06:00.000Z',
+  });
+  const prodOrphanTmp = path.join(
+    envProd.bundleBaseDir,
+    `.current.json.tmp-77777-${Date.now()}-cafebabe`
+  );
+  fs.writeFileSync(prodOrphanTmp, 'prod-partial');
+  assert.throws(
+    () =>
+      runIntegratedBackup({
+        srcPath: envTest.dbPath,
+        bundleBaseDir: envProd.bundleBaseDir,
+        assetsDir: envTest.assetsDir,
+        mediaEnv: 'test',
+        journalPath: envTest.journalPath,
+        nowIso: '2026-12-02T11:07:00.000Z',
+      }),
+    /専用|一致しない/
+  );
+  assert.equal(fs.existsSync(prodOrphanTmp), true);
+  assert.equal(resolveLatestBackupBundleDir(envProd.bundleBaseDir, { expectedMediaEnv: 'prod' }), prodGen1.bundleDir);
 });
