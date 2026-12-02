@@ -37,11 +37,49 @@ const { validateMediaAssetId } = require('./validators');
 
 const BUNDLE_FORMAT_V5 = 'basic_board_backup_v5';
 const BACKUP_POINTER_FORMAT_V1 = 'basic_board_backup_pointer_v1';
+const RESTORE_PENDING_CLEANUP_FILENAME = '.restore-pending-cleanup.json';
 const EXPECTED_SCHEMA_V5 = 5;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const ISO_UTC_MS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const SAFE_GENERATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{3,80}$/;
 const SAFE_MEDIA_ENV_RE = /^[a-z0-9_-]{1,16}$/i;
+
+function parseExpectedJournalCheckpoint({ expectedJournalSeq, expectedJournalHash }) {
+  const hasSeq =
+    expectedJournalSeq !== undefined &&
+    expectedJournalSeq !== null &&
+    String(expectedJournalSeq).trim() !== '';
+  const hasHash =
+    expectedJournalHash !== undefined &&
+    expectedJournalHash !== null &&
+    String(expectedJournalHash).trim() !== '';
+  if (!hasSeq && !hasHash) {
+    return null;
+  }
+  if (!hasSeq || !hasHash) {
+    throw new Error(
+      '期待削除ジャーナル検証には --expected-journal-seq と --expected-journal-hash の両方をペアで指定してください。'
+    );
+  }
+  let seqNum;
+  if (typeof expectedJournalSeq === 'number') {
+    if (!Number.isSafeInteger(expectedJournalSeq) || expectedJournalSeq < 0) {
+      throw new Error(`expectedJournalSeq が不正です: ${String(expectedJournalSeq)}`);
+    }
+    seqNum = expectedJournalSeq;
+  } else {
+    const seqStr = String(expectedJournalSeq).trim();
+    if (!/^\d+$/.test(seqStr) || !Number.isSafeInteger(Number(seqStr))) {
+      throw new Error(`expectedJournalSeq が非負整数ではありません: ${seqStr}`);
+    }
+    seqNum = Number(seqStr);
+  }
+  const cleanHash = String(expectedJournalHash).trim().toLowerCase();
+  if (!SHA256_HEX_RE.test(cleanHash)) {
+    throw new Error(`expectedJournalHash が 64 桁の 16 進 SHA-256 ではありません: ${cleanHash}`);
+  }
+  return { seq: seqNum, hash: cleanHash };
+}
 
 function normalizeUtcIsoStrict(rawValue) {
   if (typeof rawValue !== 'string' || !rawValue.trim()) {
@@ -247,7 +285,14 @@ function inspectDatabaseSchemaAndHealth(dbPath, { expectedSchemaVersion = null }
     };
 
     if (schemaVersion < EXPECTED_SCHEMA_V5) {
-      return { schemaVersion, counts: baseCounts, attachedVariants: [], pendingOutboxIds: [] };
+      return {
+        schemaVersion,
+        counts: baseCounts,
+        attachedVariants: [],
+        uncommittedAssetIds: [],
+        pendingOutboxIds: [],
+        pendingOutboxEvents: [],
+      };
     }
 
     const brokenPostLinks = Number(
@@ -332,14 +377,25 @@ function inspectDatabaseSchemaAndHealth(dbPath, { expectedSchemaVersion = null }
       }));
 
     let pendingOutboxIds = [];
+    let pendingOutboxEvents = [];
     const outboxTbl = probe
       .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'delete_journal_outbox'")
       .get();
     if (outboxTbl) {
-      pendingOutboxIds = probe
-        .prepare(`SELECT id FROM delete_journal_outbox WHERE flushed_at IS NULL ORDER BY id ASC`)
-        .all()
-        .map((r) => Number(r.id));
+      const outboxCols = probe.prepare('PRAGMA table_info(delete_journal_outbox)').all();
+      const hasEventIdCol = outboxCols.some((c) => c.name === 'event_id');
+      const pendingRows = probe
+        .prepare(
+          hasEventIdCol
+            ? 'SELECT id, event_id FROM delete_journal_outbox WHERE flushed_at IS NULL ORDER BY id ASC'
+            : 'SELECT id, NULL AS event_id FROM delete_journal_outbox WHERE flushed_at IS NULL ORDER BY id ASC'
+        )
+        .all();
+      pendingOutboxEvents = pendingRows.map((r) => ({
+        id: Number(r.id),
+        eventId: r.event_id ? String(r.event_id).toLowerCase() : null,
+      }));
+      pendingOutboxIds = pendingOutboxEvents.map((e) => e.id);
     }
 
     return {
@@ -352,6 +408,7 @@ function inspectDatabaseSchemaAndHealth(dbPath, { expectedSchemaVersion = null }
       attachedVariants,
       uncommittedAssetIds,
       pendingOutboxIds,
+      pendingOutboxEvents,
     };
   } finally {
     probe.close();
@@ -847,6 +904,7 @@ function verifyIntegratedBackupBundle(bundleDirOrBase, options = {}) {
     journalInfo,
     uncommittedAssetIds: dbInfo.uncommittedAssetIds,
     pendingOutboxIds: dbInfo.pendingOutboxIds || [],
+    pendingOutboxEvents: dbInfo.pendingOutboxEvents || [],
   };
 }
 
@@ -878,6 +936,8 @@ function runIntegratedBackup(options = {}) {
       : null;
   const backupCreatedAt = normalizeUtcIsoStrict(options.nowIso || new Date().toISOString());
   const beforePromoteHook = typeof options.beforePromoteHook === 'function' ? options.beforePromoteHook : null;
+  const cleanupRemoveDirFn =
+    typeof options.cleanupRemoveDirFn === 'function' ? options.cleanupRemoveDirFn : null;
 
   if (srcPath === ':memory:') {
     throw new Error('インメモリDBの統合バックアップには対応していません。');
@@ -950,6 +1010,9 @@ function runIntegratedBackup(options = {}) {
   const lockInfo = liveStorage.acquireBackupLock({ holder: 'integrated-backup' });
 
   let promotedDirCreated = false;
+  let pointerCommitted = false;
+  let pointerPayload;
+  let verified;
   try {
     ensureSecureDir(stagingDir, 0o700);
     const stagingDbPath = path.join(stagingDir, 'board_backup.db');
@@ -1030,14 +1093,21 @@ function runIntegratedBackup(options = {}) {
     if (!liveJournalInfo.exists || liveJournalInfo.formatVersion !== JOURNAL_SCHEMA_VERSION) {
       throw new Error('有効な v2 削除ジャーナルが存在しないため統合バックアップを中断しました。');
     }
-    if (snapInfo.pendingOutboxIds.length > 0) {
+    if (snapInfo.pendingOutboxEvents && snapInfo.pendingOutboxEvents.length > 0) {
+      const recordedEventIds = new Set(
+        liveJournalInfo.entries.map((e) => e.event_id).filter((eid) => eid !== null)
+      );
       const recordedOutboxIds = new Set(
         liveJournalInfo.entries.map((e) => e.outbox_id).filter((id) => id !== null)
       );
-      for (const pendingId of snapInfo.pendingOutboxIds) {
-        if (!recordedOutboxIds.has(pendingId)) {
+      for (const pendingEv of snapInfo.pendingOutboxEvents) {
+        const isRecorded =
+          pendingEv.eventId !== null
+            ? recordedEventIds.has(pendingEv.eventId)
+            : recordedOutboxIds.has(pendingEv.id);
+        if (!isRecorded) {
           throw new Error(
-            `スナップショット時点の削除 Outbox ID=${pendingId} が削除ジャーナルに未反映のためバックアップを中断しました。`
+            `スナップショット時点の削除 Outbox (${pendingEv.eventId ? `event_id=${pendingEv.eventId}` : `outbox_id=${pendingEv.id}`}) が削除ジャーナルに未反映のためバックアップを中断しました。`
           );
         }
       }
@@ -1081,7 +1151,7 @@ function runIntegratedBackup(options = {}) {
     const manifestPath = path.join(stagingDir, 'manifest.json');
     writeFileAtomicSecure(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 0o600);
 
-    const verified = verifyIntegratedBackupBundle(stagingDir, { expectedMediaEnv: mediaEnv });
+    verified = verifyIntegratedBackupBundle(stagingDir, { expectedMediaEnv: mediaEnv });
 
     // 5. 不変世代ディレクトリへ確定昇格 → フック → 単一ポインタ current.json を原子的切替
     fs.renameSync(stagingDir, finalGenDir);
@@ -1096,7 +1166,7 @@ function runIntegratedBackup(options = {}) {
       });
     }
 
-    const pointerPayload = {
+    pointerPayload = {
       pointer_format: BACKUP_POINTER_FORMAT_V1,
       generation_id: genId,
       relative_dir: `generations/${genId}`,
@@ -1106,42 +1176,82 @@ function runIntegratedBackup(options = {}) {
       manifest_sha256: verified.manifestSha256,
     };
     writeFileAtomicSecure(pointerPath, `${JSON.stringify(pointerPayload, null, 2)}\n`, 0o600);
-
-    // 6. 新ポインタ確立後に古い世代や残骸（および古い legacy latest/ があれば）を安全掃除
-    for (const entry of fs.readdirSync(generationsDir, { withFileTypes: true })) {
-      if (entry.name !== genId) {
-        removeDirWithRetry(path.join(generationsDir, entry.name));
-      }
-    }
-    const legacyLatestDir = path.join(bundleBaseDir, 'latest');
-    if (fs.existsSync(legacyLatestDir)) {
-      const lst = assertNotSymlinkPath(legacyLatestDir, 'legacy latest');
-      if (lst && lst.isDirectory()) {
-        removeDirWithRetry(legacyLatestDir);
-      }
-    }
-
-    return {
-      success: true,
-      mode: 'integrated_v5',
-      bundleBaseDir,
-      pointerPath,
-      generationId: genId,
-      bundleDir: finalGenDir,
-      dbPath: path.join(finalGenDir, 'board_backup.db'),
-      manifestPath: path.join(finalGenDir, 'manifest.json'),
-      manifest: verified.manifest,
-      lockInfo,
-    };
+    pointerCommitted = true;
   } catch (err) {
     removeDirWithRetry(stagingDir);
-    if (promotedDirCreated && fs.existsSync(finalGenDir)) {
+    if (promotedDirCreated && !pointerCommitted && fs.existsSync(finalGenDir)) {
       removeDirWithRetry(finalGenDir);
     }
     throw err;
   } finally {
     liveStorage.releaseBackupLock();
   }
+
+  // 6. 新ポインタ確立後は、古い世代や legacy latest/ の掃除が失敗しても新世代や current.json は破棄しない（P1-4）
+  const cleanupWarnings = [];
+  function removeOldDirSafely(dirPath, kindLabel) {
+    try {
+      if (cleanupRemoveDirFn) {
+        cleanupRemoveDirFn(dirPath, kindLabel);
+      } else {
+        removeDirWithRetry(dirPath);
+      }
+    } catch (cleanupErr) {
+      const errMsg = String(cleanupErr?.message || cleanupErr || 'BACKUP_CLEANUP_FAILED').slice(0, 300);
+      cleanupWarnings.push({
+        path: dirPath,
+        kind: kindLabel,
+        error: errMsg,
+      });
+      console.warn(
+        `[BACKUP] [CLEANUP_WARN] 新世代は確定済みですが旧バックアップ(${kindLabel})の削除に失敗しました: ${dirPath} (${errMsg})`
+      );
+    }
+  }
+
+  try {
+    for (const entry of fs.readdirSync(generationsDir, { withFileTypes: true })) {
+      if (entry.name !== genId) {
+        removeOldDirSafely(path.join(generationsDir, entry.name), `old_generation:${entry.name}`);
+      }
+    }
+  } catch (readGenErr) {
+    cleanupWarnings.push({
+      path: generationsDir,
+      kind: 'list_generations',
+      error: String(readGenErr?.message || readGenErr || 'READDIR_FAILED').slice(0, 300),
+    });
+  }
+
+  const legacyLatestDir = path.join(bundleBaseDir, 'latest');
+  try {
+    if (fs.existsSync(legacyLatestDir)) {
+      const lst = assertNotSymlinkPath(legacyLatestDir, 'legacy latest');
+      if (lst && lst.isDirectory()) {
+        removeOldDirSafely(legacyLatestDir, 'legacy_latest');
+      }
+    }
+  } catch (legacyErr) {
+    cleanupWarnings.push({
+      path: legacyLatestDir,
+      kind: 'legacy_latest',
+      error: String(legacyErr?.message || legacyErr || 'LEGACY_CLEANUP_FAILED').slice(0, 300),
+    });
+  }
+
+  return {
+    success: true,
+    mode: 'integrated_v5',
+    bundleBaseDir,
+    pointerPath,
+    generationId: genId,
+    bundleDir: finalGenDir,
+    dbPath: path.join(finalGenDir, 'board_backup.db'),
+    manifestPath: path.join(finalGenDir, 'manifest.json'),
+    manifest: verified.manifest,
+    lockInfo,
+    cleanupWarnings,
+  };
 }
 
 /**
@@ -1224,8 +1334,12 @@ function restoreIntegratedBackup(options = {}) {
       ? resolveDeleteJournalPath(rawMirrorPath)
       : null;
   const restoreNowIso = normalizeUtcIsoStrict(options.nowIso || new Date().toISOString());
+  const expectedCheckpoint = parseExpectedJournalCheckpoint({
+    expectedJournalSeq: options.expectedJournalSeq,
+    expectedJournalHash: options.expectedJournalHash,
+  });
 
-  // P1-2: 公開先復元時は最新削除記録の存在・連鎖連続性・ミラー・未転記 Outbox をファイル変更前に厳格検証
+  // P1-2: 公開先復元時は最新削除記録の存在・連鎖連続性・ミラー／期待連番ハッシュ・既存DB全Outbox をファイル変更前に厳格検証
   let replayEntries = [];
   if (!isIsolatedRestore) {
     const liveJournalInfo = parseAndInspectJournalFile(journalPath, {
@@ -1251,6 +1365,10 @@ function restoreIntegratedBackup(options = {}) {
       currentLabel: '最新の削除記録',
     });
 
+    let hasLiveDbFreshnessProof = false;
+    let hasMirrorFreshnessProof = false;
+    let hasExplicitCheckpointProof = false;
+
     if (mirrorJournalPath) {
       const mirrorInfo = parseAndInspectJournalFile(mirrorJournalPath, { expectedMediaEnv });
       if (!mirrorInfo.exists || mirrorInfo.sizeBytes === 0) {
@@ -1265,41 +1383,101 @@ function restoreIntegratedBackup(options = {}) {
           `ミラー側の削除記録 (seq=${mirrorInfo.lastSeq}) が主記録 (seq=${liveJournalInfo.lastSeq}) より進んでおり、主記録が欠落しています。`
         );
       }
+      if (
+        mirrorInfo.lastSeq !== liveJournalInfo.lastSeq ||
+        mirrorInfo.lastEntrySha256 !== liveJournalInfo.lastEntrySha256
+      ) {
+        throw new Error(
+          `ミラー側の削除記録 (seq=${mirrorInfo.lastSeq}) と主記録 (seq=${liveJournalInfo.lastSeq}) の末尾状態が一致しません。`
+        );
+      }
+      hasMirrorFreshnessProof = true;
     }
 
-    // 既存公開DBが開ける場合は、最新ジャーナル未収録の Outbox が残っていないか検査（P1-3）
+    if (expectedCheckpoint) {
+      if (liveJournalInfo.lastSeq < expectedCheckpoint.seq) {
+        throw new Error(
+          `最新の削除記録 (seq=${liveJournalInfo.lastSeq}) が期待連番 (seq=${expectedCheckpoint.seq}) より古く、最新削除記録が欠落しています。`
+        );
+      }
+      const checkpointRow = liveJournalInfo.allRows[expectedCheckpoint.seq];
+      if (!checkpointRow || checkpointRow.entry_sha256 !== expectedCheckpoint.hash) {
+        throw new Error(
+          `最新の削除記録 seq=${expectedCheckpoint.seq} のハッシュが期待値と一致しません（別系統または古い記録）。`
+        );
+      }
+      hasExplicitCheckpointProof = true;
+    }
+
+    // 既存公開DBが開ける場合は、flushed_at を問わず全 deletion Outbox が最新ジャーナルへ含まれるか厳格検査（P1-2 + P1-3）
     if (fs.existsSync(destDbPath)) {
-      let existingOutboxPending = [];
+      let existingOutboxRows = [];
       let destCheckProbe = null;
+      let probeValidV5WithOutbox = false;
       try {
         destCheckProbe = new DatabaseSync(destDbPath, { readOnly: true });
+        const uv = Number(destCheckProbe.prepare('PRAGMA user_version').get()?.user_version ?? 0);
         const hasOutbox = destCheckProbe
           .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'delete_journal_outbox'")
           .get();
-        if (hasOutbox) {
-          existingOutboxPending = destCheckProbe
-            .prepare('SELECT id FROM delete_journal_outbox WHERE flushed_at IS NULL ORDER BY id ASC')
+        if (uv === EXPECTED_SCHEMA_V5 && hasOutbox) {
+          probeValidV5WithOutbox = true;
+          const outboxCols = destCheckProbe.prepare('PRAGMA table_info(delete_journal_outbox)').all();
+          const hasEventIdCol = outboxCols.some((c) => c.name === 'event_id');
+          existingOutboxRows = destCheckProbe
+            .prepare(
+              hasEventIdCol
+                ? 'SELECT id, event_id, flushed_at FROM delete_journal_outbox ORDER BY id ASC'
+                : 'SELECT id, NULL AS event_id, flushed_at FROM delete_journal_outbox ORDER BY id ASC'
+            )
             .all()
-            .map((r) => Number(r.id));
+            .map((r) => ({
+              id: Number(r.id),
+              eventId: r.event_id ? String(r.event_id).toLowerCase() : null,
+              flushedAt: r.flushed_at ? String(r.flushed_at) : null,
+            }));
         }
       } catch {
-        // 既存DB自体が破損して開けない災害復旧時は外部最新ジャーナルのみで続行
+        // 既存DB自体が破損または非SQLiteで開けない災害時は、独立鮮度証明（ミラーまたは期待ハッシュ）で検証する
+        probeValidV5WithOutbox = false;
       } finally {
         if (destCheckProbe) {
           destCheckProbe.close();
         }
       }
-      if (existingOutboxPending.length > 0) {
-        const recordedIds = new Set(
-          liveJournalInfo.entries.map((e) => e.outbox_id).filter((id) => id !== null)
-        );
-        const missingIds = existingOutboxPending.filter((id) => !recordedIds.has(id));
-        if (missingIds.length > 0) {
-          throw new Error(
-            `稼働先DBに外部削除記録へ未転記の操作 (outbox_id=${missingIds.join(',')}) が残っているためリストアを中止しました。先にフラッシュまたは隔離展開を行ってください。`
+
+      if (probeValidV5WithOutbox) {
+        hasLiveDbFreshnessProof = true;
+        if (existingOutboxRows.length > 0) {
+          const recordedEventIds = new Set(
+            liveJournalInfo.entries.map((e) => e.event_id).filter((eid) => eid !== null)
           );
+          const recordedOutboxIds = new Set(
+            liveJournalInfo.entries.map((e) => e.outbox_id).filter((id) => id !== null)
+          );
+          const missingLabels = [];
+          for (const row of existingOutboxRows) {
+            const isRecorded =
+              row.eventId !== null
+                ? recordedEventIds.has(row.eventId)
+                : recordedOutboxIds.has(row.id);
+            if (!isRecorded) {
+              missingLabels.push(row.eventId ? `event_id=${row.eventId}` : `outbox_id=${row.id}`);
+            }
+          }
+          if (missingLabels.length > 0) {
+            throw new Error(
+              `稼働先DBに存在する削除記録 (${missingLabels.join(', ')}) が指定された削除ジャーナルに含まれていないため（古いジャーナルまたは未転記 Outbox）、公開先へのリストアを中止しました。最新の削除ジャーナルを指定してください。`
+            );
+          }
         }
       }
+    }
+
+    if (!hasLiveDbFreshnessProof && !hasMirrorFreshnessProof && !hasExplicitCheckpointProof) {
+      throw new Error(
+        '元DBが不在または読み取り不能なため削除ジャーナルの鮮度を検証できません。公開先へリストアするには別保管先ミラー (--mirror-journal / MEDIA_DELETE_JOURNAL_MIRROR_PATH) または最終記録の期待値 (--expected-journal-seq と --expected-journal-hash) を指定するか、確認用途の場合は --isolated-dir <dir> --allow-incomplete-journal を使用してください。'
+      );
     }
 
     const bundleLastSeq = verified.journalInfo.lastSeq;
@@ -1367,9 +1545,20 @@ function restoreIntegratedBackup(options = {}) {
   let hadPrevShm = false;
   let assetsSwapped = false;
   let hadPrevAssets = false;
+  let restoreCommitted = false;
 
   const beforeCommitCleanupHook =
     typeof options.beforeCommitCleanupHook === 'function' ? options.beforeCommitCleanupHook : null;
+  const cleanupRemoveFn =
+    typeof options.cleanupRemoveFn === 'function' ? options.cleanupRemoveFn : null;
+
+  let auditedDb = null;
+  let gcResult = { deletedCount: 0 };
+  let replayedSoftDeletedPosts = 0;
+  let replayedPurgedPosts = 0;
+  let replayedPurgedThreads = 0;
+  let replayedDetachedMedia = 0;
+  const replayedAssetSet = new Set();
 
   try {
     fs.copyFileSync(verified.dbPath, tempDbPath);
@@ -1420,12 +1609,6 @@ function restoreIntegratedBackup(options = {}) {
 
     // リストア後処理: 全セッション無効化 + 未確定破棄 + P1-1 全削除リプレイ + GC
     const restoredStorage = createLocalStorageAdapter({ rootDir: destAssetsDir, envName: expectedMediaEnv });
-    let gcResult;
-    let replayedSoftDeletedPosts = 0;
-    let replayedPurgedPosts = 0;
-    let replayedPurgedThreads = 0;
-    let replayedDetachedMedia = 0;
-    const replayedAssetSet = new Set();
     const expectedSoftDeletedPostIds = new Set();
     const expectedPurgedPostIds = new Set();
     const expectedPurgedThreadIds = new Set();
@@ -1488,7 +1671,7 @@ function restoreIntegratedBackup(options = {}) {
     }
 
     // 最終自己監査（P1-1 再公開ゼロ + broken ref=0 + 全 attached 画像 SHA-256 一致）
-    const auditedDb = inspectDatabaseSchemaAndHealth(destDbPath, {
+    auditedDb = inspectDatabaseSchemaAndHealth(destDbPath, {
       expectedSchemaVersion: EXPECTED_SCHEMA_V5,
     });
     const auditProbe = new DatabaseSync(destDbPath, { readOnly: true });
@@ -1529,62 +1712,41 @@ function restoreIntegratedBackup(options = {}) {
       }
     }
 
-    // すべて成功した後にのみ元 DB 退避ファイル群・旧アセット退避を破棄
-    if (hadPrevDb && fs.existsSync(prevDbPath)) fs.rmSync(prevDbPath, { force: true });
-    if (hadPrevWal && fs.existsSync(prevWalPath)) fs.rmSync(prevWalPath, { force: true });
-    if (hadPrevShm && fs.existsSync(prevShmPath)) fs.rmSync(prevShmPath, { force: true });
-    if (hadPrevAssets && fs.existsSync(prevAssetsDir)) {
-      removeDirWithRetry(prevAssetsDir);
-    }
-
-    return {
-      success: true,
-      isolatedRestore: isIsolatedRestore,
-      mediaEnv: expectedMediaEnv,
-      restoredFrom: verified.bundleDir,
-      destDbPath,
-      destAssetsDir,
-      manifestCreatedAt: manifest.created_at,
-      journalEntriesReplayed: replayEntries.length,
-      replayedAssetsCount: replayedAssetSet.size,
-      replayedDetachedCount: replayedDetachedMedia,
-      replayedSoftDeletedPosts,
-      replayedPurgedPosts,
-      replayedPurgedThreads,
-      gcDeletedCount: gcResult.deletedCount,
-      remainingAttachedVariants: auditedDb.attachedVariants.length,
-    };
+    // 確定点（P1-3）: この行を超えたらロールバックパスには二度と入らない
+    restoreCommitted = true;
   } catch (err) {
-    // 原子的ロールバック（DB + WAL + SHM の 3 点を完全に復元する）
-    try {
-      if (assetsSwapped && fs.existsSync(destAssetsDir)) {
-        removeDirWithRetry(destAssetsDir);
+    if (!restoreCommitted) {
+      // 原子的ロールバック（DB + WAL + SHM の 3 点を完全に復元する）
+      try {
+        if (assetsSwapped && fs.existsSync(destAssetsDir)) {
+          removeDirWithRetry(destAssetsDir);
+        }
+        if (hadPrevAssets && !fs.existsSync(destAssetsDir) && fs.existsSync(prevAssetsDir)) {
+          fs.renameSync(prevAssetsDir, destAssetsDir);
+        }
+      } catch {
+        // rollback best-effort
       }
-      if (hadPrevAssets && !fs.existsSync(destAssetsDir) && fs.existsSync(prevAssetsDir)) {
-        fs.renameSync(prevAssetsDir, destAssetsDir);
-      }
-    } catch {
-      // rollback best-effort
-    }
-    try {
-      if (dbSwapped) {
-        for (const candidate of [destDbPath, walPath, shmPath]) {
-          if (fs.existsSync(candidate)) {
-            fs.rmSync(candidate, { force: true });
+      try {
+        if (dbSwapped) {
+          for (const candidate of [destDbPath, walPath, shmPath]) {
+            if (fs.existsSync(candidate)) {
+              fs.rmSync(candidate, { force: true });
+            }
           }
         }
+        if (hadPrevDb && !fs.existsSync(destDbPath) && fs.existsSync(prevDbPath)) {
+          fs.renameSync(prevDbPath, destDbPath);
+        }
+        if (hadPrevWal && !fs.existsSync(walPath) && fs.existsSync(prevWalPath)) {
+          fs.renameSync(prevWalPath, walPath);
+        }
+        if (hadPrevShm && !fs.existsSync(shmPath) && fs.existsSync(prevShmPath)) {
+          fs.renameSync(prevShmPath, shmPath);
+        }
+      } catch {
+        // rollback best-effort
       }
-      if (hadPrevDb && !fs.existsSync(destDbPath) && fs.existsSync(prevDbPath)) {
-        fs.renameSync(prevDbPath, destDbPath);
-      }
-      if (hadPrevWal && !fs.existsSync(walPath) && fs.existsSync(prevWalPath)) {
-        fs.renameSync(prevWalPath, walPath);
-      }
-      if (hadPrevShm && !fs.existsSync(shmPath) && fs.existsSync(prevShmPath)) {
-        fs.renameSync(prevShmPath, shmPath);
-      }
-    } catch {
-      // rollback best-effort
     }
     if (fs.existsSync(tempDbPath)) {
       fs.rmSync(tempDbPath, { force: true });
@@ -1594,6 +1756,196 @@ function restoreIntegratedBackup(options = {}) {
     }
     throw err;
   }
+
+  // 確定後cleanup（失敗しても復元済みDB・画像には触れず、未削除リストを永続化する: P1-3）
+  const pendingManifestPath = path.join(dbParentDir, RESTORE_PENDING_CLEANUP_FILENAME);
+  const cleanupTargets = [];
+  if (hadPrevDb) cleanupTargets.push({ path: prevDbPath, kind: 'prev_db' });
+  if (hadPrevWal) cleanupTargets.push({ path: prevWalPath, kind: 'prev_wal' });
+  if (hadPrevShm) cleanupTargets.push({ path: prevShmPath, kind: 'prev_shm' });
+  if (hadPrevAssets) cleanupTargets.push({ path: prevAssetsDir, kind: 'prev_assets' });
+
+  const cleanupPending = [];
+  for (const target of cleanupTargets) {
+    try {
+      if (cleanupRemoveFn) {
+        cleanupRemoveFn(target.path, target.kind);
+      } else if (target.kind === 'prev_assets') {
+        removeDirWithRetry(target.path);
+      } else if (fs.existsSync(target.path)) {
+        fs.rmSync(target.path, { force: true });
+      }
+    } catch (cleanupErr) {
+      const errMsg = String(cleanupErr?.message || cleanupErr || 'CLEANUP_FAILED').slice(0, 300);
+      cleanupPending.push({
+        path: target.path,
+        kind: target.kind,
+        failed_at: restoreNowIso,
+        error: errMsg,
+      });
+      console.warn(
+        `[BACKUP] [RESTORE_CLEANUP_PENDING] リストアは確定しましたが旧退避(${target.kind})の削除に失敗しました: ${target.path} (${errMsg})`
+      );
+    }
+  }
+
+  let savedPendingManifestPath = null;
+  if (cleanupPending.length > 0) {
+    try {
+      let existingItems = [];
+      const existingStat = assertNotSymlinkPath(pendingManifestPath, RESTORE_PENDING_CLEANUP_FILENAME);
+      if (existingStat && existingStat.isFile()) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(pendingManifestPath, 'utf8'));
+          if (Array.isArray(parsed?.pending)) {
+            existingItems = parsed.pending;
+          }
+        } catch {
+          existingItems = [];
+        }
+      }
+      const mergedByPath = new Map();
+      for (const item of [...existingItems, ...cleanupPending]) {
+        if (item && typeof item.path === 'string') {
+          mergedByPath.set(item.path, item);
+        }
+      }
+      writeFileAtomicSecure(
+        pendingManifestPath,
+        `${JSON.stringify({ updated_at: restoreNowIso, pending: Array.from(mergedByPath.values()) }, null, 2)}\n`,
+        0o600
+      );
+      savedPendingManifestPath = pendingManifestPath;
+    } catch (manifestErr) {
+      console.warn(
+        `[BACKUP] [RESTORE_CLEANUP_PENDING] 未削除リストファイル(${pendingManifestPath})の保存に失敗しました: ${manifestErr?.message || manifestErr}`
+      );
+    }
+  }
+
+  return {
+    success: true,
+    isolatedRestore: isIsolatedRestore,
+    mediaEnv: expectedMediaEnv,
+    restoredFrom: verified.bundleDir,
+    destDbPath,
+    destAssetsDir,
+    manifestCreatedAt: manifest.created_at,
+    journalEntriesReplayed: replayEntries.length,
+    replayedAssetsCount: replayedAssetSet.size,
+    replayedDetachedCount: replayedDetachedMedia,
+    replayedSoftDeletedPosts,
+    replayedPurgedPosts,
+    replayedPurgedThreads,
+    gcDeletedCount: gcResult.deletedCount,
+    remainingAttachedVariants: auditedDb.attachedVariants.length,
+    cleanupPending,
+    cleanupPendingManifestPath: savedPendingManifestPath,
+  };
+}
+
+/**
+ * リストア確定後に削除失敗して残存した旧退避ファイル群（.restore-prev-*）を安全に再削除する。
+ */
+function cleanupPendingRestoreArtifacts({
+  dbPath = process.env.DB_PATH || './data/board.db',
+  removeFn = null,
+} = {}) {
+  const destDbPath = resolveProjectDbPath(dbPath);
+  if (destDbPath === ':memory:') {
+    throw new Error('インメモリDBには対応していません。');
+  }
+  const dbParentDir = path.dirname(destDbPath);
+  const pendingManifestPath = path.join(dbParentDir, RESTORE_PENDING_CLEANUP_FILENAME);
+  const manifestStat = assertNotSymlinkPath(pendingManifestPath, RESTORE_PENDING_CLEANUP_FILENAME);
+  if (!manifestStat) {
+    return {
+      foundManifest: false,
+      manifestPath: pendingManifestPath,
+      removedCount: 0,
+      remainingCount: 0,
+      remaining: [],
+      manifestRemoved: false,
+    };
+  }
+  if (!manifestStat.isFile()) {
+    throw new Error(`${RESTORE_PENDING_CLEANUP_FILENAME} が通常ファイルではありません: ${pendingManifestPath}`);
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(pendingManifestPath, 'utf8'));
+  } catch {
+    throw new Error(`${RESTORE_PENDING_CLEANUP_FILENAME} の JSON パースに失敗しました。`);
+  }
+  if (!parsed || !Array.isArray(parsed.pending)) {
+    throw new Error(`${RESTORE_PENDING_CLEANUP_FILENAME} の pending 配列が不正です。`);
+  }
+
+  const customRemoveFn = typeof removeFn === 'function' ? removeFn : null;
+  const nowIso = new Date().toISOString();
+  let removedCount = 0;
+  const remaining = [];
+
+  for (const item of parsed.pending) {
+    if (!item || typeof item.path !== 'string' || !item.path.trim()) {
+      throw new Error(`${RESTORE_PENDING_CLEANUP_FILENAME} に不正なパス要素が含まれています。`);
+    }
+    const targetPath = path.resolve(item.path);
+    const baseName = path.basename(targetPath);
+    if (!baseName.startsWith('.restore-prev-')) {
+      throw new Error(
+        `安全ガード: 退避一時ファイル (.restore-prev-*) 以外の削除を拒否しました: ${targetPath}`
+      );
+    }
+    const st = assertNotSymlinkPath(targetPath, item.kind || 'restore artifact');
+    if (!st) {
+      removedCount += 1;
+      continue;
+    }
+    try {
+      if (customRemoveFn) {
+        customRemoveFn(targetPath, item.kind || 'restore_prev');
+      } else if (st.isDirectory()) {
+        removeDirWithRetry(targetPath);
+      } else {
+        fs.rmSync(targetPath, { force: true });
+      }
+      removedCount += 1;
+    } catch (cleanupErr) {
+      remaining.push({
+        ...item,
+        last_retry_at: nowIso,
+        error: String(cleanupErr?.message || cleanupErr || 'CLEANUP_RETRY_FAILED').slice(0, 300),
+      });
+    }
+  }
+
+  if (remaining.length === 0) {
+    fs.rmSync(pendingManifestPath, { force: true });
+    return {
+      foundManifest: true,
+      manifestPath: pendingManifestPath,
+      removedCount,
+      remainingCount: 0,
+      remaining: [],
+      manifestRemoved: true,
+    };
+  }
+
+  writeFileAtomicSecure(
+    pendingManifestPath,
+    `${JSON.stringify({ updated_at: nowIso, pending: remaining }, null, 2)}\n`,
+    0o600
+  );
+  return {
+    foundManifest: true,
+    manifestPath: pendingManifestPath,
+    removedCount,
+    remainingCount: remaining.length,
+    remaining,
+    manifestRemoved: false,
+  };
 }
 
 function detectLiveSchemaVersion(rawSrcPath = process.env.DB_PATH || './data/board.db') {
@@ -1647,7 +1999,7 @@ function main() {
       const target = args[1];
       if (!target || target.startsWith('-')) {
         console.error(
-          '使い方: MEDIA_ENV=<prod|test|dev> node src/backup.js restore <bundleDir> --force [--expected-env <env>] [--journal <path>] [--isolated-dir <dir> --allow-incomplete-journal]'
+          '使い方: MEDIA_ENV=<prod|test|dev> node src/backup.js restore <bundleDir> --force [--expected-env <env>] [--journal <path>] [--mirror-journal <path>] [--expected-journal-seq <N> --expected-journal-hash <64hex>] [--isolated-dir <dir> --allow-incomplete-journal]'
         );
         process.exitCode = 1;
         return;
@@ -1659,6 +2011,9 @@ function main() {
       }
       const expectedEnv = parseCliFlagValue(args, '--expected-env') || process.env.MEDIA_ENV;
       const journalFlag = parseCliFlagValue(args, '--journal');
+      const mirrorJournalFlag = parseCliFlagValue(args, '--mirror-journal');
+      const expectedJournalSeqFlag = parseCliFlagValue(args, '--expected-journal-seq');
+      const expectedJournalHashFlag = parseCliFlagValue(args, '--expected-journal-hash');
       const isolatedDir = parseCliFlagValue(args, '--isolated-dir');
       const allowIncomplete = args.includes('--allow-incomplete-journal');
 
@@ -1666,15 +2021,38 @@ function main() {
         bundleDir: target,
         expectedMediaEnv: expectedEnv,
         ...(journalFlag ? { journalPath: journalFlag } : {}),
+        ...(mirrorJournalFlag ? { mirrorJournalPath: mirrorJournalFlag } : {}),
+        ...(expectedJournalSeqFlag !== undefined ? { expectedJournalSeq: expectedJournalSeqFlag } : {}),
+        ...(expectedJournalHashFlag !== undefined ? { expectedJournalHash: expectedJournalHashFlag } : {}),
         ...(isolatedDir ? { isolatedDir } : {}),
         allowIncompleteJournal: allowIncomplete,
       });
       console.log(
-        `[BACKUP] [RESTORE-OK] env=${res.mediaEnv} isolated=${res.isolatedRestore} db=${res.destDbPath} assets=${res.destAssetsDir} manifestCreatedAt=${res.manifestCreatedAt} replayedEntries=${res.journalEntriesReplayed} softDeletedPosts=${res.replayedSoftDeletedPosts} purgedPosts=${res.replayedPurgedPosts} purgedThreads=${res.replayedPurgedThreads} replayedAssets=${res.replayedAssetsCount} gcDeleted=${res.gcDeletedCount} verifiedAttachedVariants=${res.remainingAttachedVariants}`
+        `[BACKUP] [RESTORE-OK] env=${res.mediaEnv} isolated=${res.isolatedRestore} db=${res.destDbPath} assets=${res.destAssetsDir} manifestCreatedAt=${res.manifestCreatedAt} replayedEntries=${res.journalEntriesReplayed} softDeletedPosts=${res.replayedSoftDeletedPosts} purgedPosts=${res.replayedPurgedPosts} purgedThreads=${res.replayedPurgedThreads} replayedAssets=${res.replayedAssetsCount} gcDeleted=${res.gcDeletedCount} verifiedAttachedVariants=${res.remainingAttachedVariants} cleanupPending=${res.cleanupPending.length}`
       );
+      if (res.cleanupPending.length > 0) {
+        console.warn(
+          `[BACKUP] [RESTORE_CLEANUP_PENDING] ${res.cleanupPending.length} 件の旧退避ファイルを後で清掃する必要があります。運用中に "node src/backup.js cleanup-restore" を実行してください。`
+        );
+      }
       console.log(
         '[BACKUP] [MANUAL-CHECK-REQUIRED] サービス再開前に、バンドル時点以降の人手対応操作（アカウント削除・仮パスワードリセット・ロール変更・権限変更・直近の監査ログ）を運用手順書に従い手動照合・再適用してください。'
       );
+      return;
+    }
+
+    if (subcommand === 'cleanup-restore') {
+      const dbFlag = parseCliFlagValue(args, '--db') || process.env.DB_PATH || './data/board.db';
+      const res = cleanupPendingRestoreArtifacts({ dbPath: dbFlag });
+      console.log(
+        `[BACKUP] [CLEANUP-RESTORE-OK] foundManifest=${res.foundManifest} removed=${res.removedCount} remaining=${res.remainingCount} manifestRemoved=${res.manifestRemoved}`
+      );
+      if (res.remainingCount > 0) {
+        console.error(
+          `[BACKUP] [CLEANUP-RESTORE-INCOMPLETE] ${res.remainingCount} 件の退避ファイル削除が残存しています。権限やロックを確認後に再試行してください。`
+        );
+        process.exitCode = 1;
+      }
       return;
     }
 
@@ -1712,6 +2090,7 @@ if (require.main === module) {
 module.exports = {
   BUNDLE_FORMAT_V5,
   BACKUP_POINTER_FORMAT_V1,
+  RESTORE_PENDING_CLEANUP_FILENAME,
   EXPECTED_SCHEMA_V5,
   hashFileSha256,
   resolveBackupBundleDir,
@@ -1721,4 +2100,5 @@ module.exports = {
   verifyIntegratedBackupBundle,
   runIntegratedBackup,
   restoreIntegratedBackup,
+  cleanupPendingRestoreArtifacts,
 };

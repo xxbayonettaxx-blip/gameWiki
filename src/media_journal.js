@@ -9,7 +9,7 @@
 // セキュリティ設計:
 //   - 投稿本文・ユーザー名・IPアドレス・認証情報は一切記録せず、非PIIの識別子と日時のみ保持する。
 //   - シンボリックリンク（O_NOFOLLOW / lstat）を拒否し、監査ディレクトリは 0700、ファイルは 0600 に固定する。
-//   - flushDeleteJournalOutbox により DB の Transactional Outbox から outbox_id 重複排除付きで冪等転記する。
+//   - flushDeleteJournalOutbox により DB の Transactional Outbox から不変 UUID (event_id) 重複排除付きで冪等転記する。
 // ---------------------------------------------------------------------------
 
 'use strict';
@@ -26,6 +26,7 @@ const JOURNAL_SCHEMA_VERSION_V1 = 1;
 const JOURNAL_SCHEMA_VERSION = 2;
 const ZERO_HASH_64 = '0'.repeat(64);
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ISO_UTC_MS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const SAFE_MEDIA_ENV_RE = /^[a-z0-9_-]{1,16}$/i;
 
@@ -53,6 +54,7 @@ const ALLOWED_V2_DELETE_KEYS = new Set([
   'type',
   'seq',
   'outbox_id',
+  'event_id',
   'media_env',
   'deleted_at',
   'action',
@@ -93,6 +95,33 @@ function validateMediaEnvName(rawEnv, label = 'media_env') {
     throw new Error(`削除ジャーナルの ${label} が不正です: ${String(rawEnv || '')}`);
   }
   return rawEnv.trim();
+}
+
+function normalizeEventId(rawEventId) {
+  if (rawEventId === null || rawEventId === undefined) {
+    return null;
+  }
+  if (typeof rawEventId !== 'string') {
+    throw new Error('削除ジャーナルの event_id は UUID 文字列である必要があります。');
+  }
+  const normalized = rawEventId.trim().toLowerCase();
+  if (!UUID_RE.test(normalized)) {
+    throw new Error(`削除ジャーナルの event_id が不正な UUID です: ${normalized || '(empty)'}`);
+  }
+  return normalized;
+}
+
+function extractDeletePayloadForComparison(row) {
+  return {
+    media_env: row.media_env,
+    deleted_at: row.deleted_at,
+    action: row.action,
+    thread_id: row.thread_id,
+    thread_created_at: row.thread_created_at,
+    post_ids: row.post_ids,
+    post_refs: row.post_refs,
+    assets: row.assets,
+  };
 }
 
 function canonicalJson(value) {
@@ -323,6 +352,7 @@ function validateAndNormalizeV2Row(rawInput) {
     }
     outboxId = rawInput.outbox_id;
   }
+  const eventId = normalizeEventId(rawInput.event_id);
   const mediaEnv = validateMediaEnvName(rawInput.media_env);
   const deletedAt = normalizeUtcIsoStrict(rawInput.deleted_at);
   if (!ISO_UTC_MS_RE.test(deletedAt)) {
@@ -367,6 +397,7 @@ function validateAndNormalizeV2Row(rawInput) {
     type: 'delete',
     seq: rawInput.seq,
     outbox_id: outboxId,
+    event_id: eventId,
     media_env: mediaEnv,
     deleted_at: deletedAt,
     action,
@@ -406,6 +437,7 @@ function buildDeleteRow({
   seq,
   prevSha256,
   outboxId = null,
+  eventId = null,
   mediaEnv,
   deletedAt,
   action,
@@ -433,6 +465,7 @@ function buildDeleteRow({
   if (cleanOutboxId !== null && (!Number.isSafeInteger(cleanOutboxId) || cleanOutboxId <= 0)) {
     throw new Error('削除ジャーナルの outbox_id が不正です。');
   }
+  const cleanEventId = normalizeEventId(eventId);
   const normalizedPosts = normalizePostRefsAndIds({
     postIds,
     postRefs,
@@ -444,6 +477,7 @@ function buildDeleteRow({
     type: 'delete',
     seq,
     outbox_id: cleanOutboxId,
+    event_id: cleanEventId,
     media_env: validateMediaEnvName(mediaEnv),
     deleted_at: normalizeUtcIsoStrict(deletedAt),
     action: cleanAction,
@@ -585,7 +619,9 @@ function parseAndInspectJournalFile(filePath, { expectedMediaEnv = null } = {}) 
 
   const allRows = [header];
   const entries = [];
-  const seenOutboxIds = new Set();
+  // リストアをまたいだ DB 再初期化で SQLite AUTOINCREMENT の outbox_id は再利用され得るため、
+  // 一意性検査は不変 UUID である event_id でのみ行う。
+  const seenEventIds = new Set();
   let prevHash = header.entry_sha256;
 
   for (let i = 1; i < parsedRows.length; i += 1) {
@@ -606,11 +642,11 @@ function parseAndInspectJournalFile(filePath, { expectedMediaEnv = null } = {}) 
         `削除ジャーナル seq=${row.seq} のハッシュ連鎖 (prev_sha256) が一致しません（中間行の欠落または改ざん）。`
       );
     }
-    if (row.outbox_id !== null) {
-      if (seenOutboxIds.has(row.outbox_id)) {
-        throw new Error(`削除ジャーナル内に重複した outbox_id=${row.outbox_id} が存在します。`);
+    if (row.event_id !== null) {
+      if (seenEventIds.has(row.event_id)) {
+        throw new Error(`削除ジャーナル内に重複した event_id=${row.event_id} が存在します。`);
       }
-      seenOutboxIds.add(row.outbox_id);
+      seenEventIds.add(row.event_id);
     }
     prevHash = row.entry_sha256;
     allRows.push(row);
@@ -823,22 +859,47 @@ function createMediaDeleteJournal(options = {}) {
       postRefs = [],
       assets = [],
       outboxId = null,
+      eventId = null,
       mediaEnv = configuredMediaEnv,
     }) {
       const cleanEnv = validateMediaEnvName(mediaEnv);
-      const current = ensureInitialized({ mediaEnv: cleanEnv, nowIso: deletedAt });
-
-      // Outbox ID による重複排除（既記録なら再追記せず同一記録を返す）
+      let cleanOutboxId = null;
       if (outboxId !== null && outboxId !== undefined) {
-        const cleanOutboxId = Number(outboxId);
+        cleanOutboxId = Number(outboxId);
         if (!Number.isSafeInteger(cleanOutboxId) || cleanOutboxId <= 0) {
           throw new Error(`削除ジャーナルの outboxId が不正です: ${String(outboxId)}`);
         }
-        const existingEntry = current.entries.find((e) => e.outbox_id === cleanOutboxId);
+      }
+      const cleanEventId = normalizeEventId(eventId);
+      if (cleanOutboxId !== null && cleanEventId === null) {
+        throw new Error('削除ジャーナルに outboxId を指定する場合は一意な eventId (UUID) の指定が必須です。');
+      }
+
+      const current = ensureInitialized({ mediaEnv: cleanEnv, nowIso: deletedAt });
+
+      // 不変 UUID (event_id) による重複排除（既記録なら削除ペイロード完全一致を検証してから既存記録を返す）
+      if (cleanEventId !== null) {
+        const existingEntry = current.entries.find((e) => e.event_id === cleanEventId);
         if (existingEntry) {
-          if (existingEntry.action !== action) {
+          const candidateRow = buildDeleteRow({
+            seq: 1,
+            prevSha256: ZERO_HASH_64,
+            outboxId: cleanOutboxId,
+            eventId: cleanEventId,
+            mediaEnv: cleanEnv,
+            deletedAt,
+            action,
+            threadId,
+            threadCreatedAt,
+            postIds,
+            postRefs,
+            assets,
+          });
+          const existingSig = canonicalJson(extractDeletePayloadForComparison(existingEntry));
+          const candidateSig = canonicalJson(extractDeletePayloadForComparison(candidateRow));
+          if (existingSig !== candidateSig) {
             throw new Error(
-              `既存の outbox_id=${cleanOutboxId} と action が一致しません (${existingEntry.action} vs ${action})`
+              `既存の event_id=${cleanEventId} と削除ペイロードが一致しません（改ざんまたは衝突）。`
             );
           }
           syncMirrorFromMain(current);
@@ -850,7 +911,8 @@ function createMediaDeleteJournal(options = {}) {
       const newRow = buildDeleteRow({
         seq: nextSeq,
         prevSha256: current.lastEntrySha256,
-        outboxId,
+        outboxId: cleanOutboxId,
+        eventId: cleanEventId,
         mediaEnv: cleanEnv,
         deletedAt,
         action,
@@ -943,6 +1005,7 @@ function flushDeleteJournalOutbox({
         postRefs: row.postRefs,
         assets: row.assets,
         outboxId: row.id,
+        eventId: row.eventId,
       });
       db.markDeleteJournalOutboxFlushed(row.id, nowIso);
       flushedCount += 1;

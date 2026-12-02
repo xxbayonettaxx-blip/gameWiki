@@ -184,6 +184,7 @@ CREATE INDEX IF NOT EXISTS idx_post_media_post ON post_media(post_id, display_or
 -- ・投稿本文・ユーザー名・IP・秘密値は一切記録せず、非PIIの識別子と作成・削除日時のみ保持する
 CREATE TABLE IF NOT EXISTS delete_journal_outbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
     action TEXT NOT NULL CHECK(action IN (
         'admin_delete_post',
         'admin_purge_thread',

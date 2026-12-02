@@ -12,6 +12,7 @@
  * =====================================================================
  */
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
@@ -84,6 +85,22 @@ const ALLOWED_OUTBOX_ACTIONS = new Set([
   'cli_reconcile',
   'startup_reconcile',
 ]);
+
+const OUTBOX_EVENT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function normalizeOutboxEventId(rawEventId) {
+  if (rawEventId === null || rawEventId === undefined) {
+    return null;
+  }
+  const str = String(rawEventId).trim().toLowerCase();
+  if (!str) {
+    return null;
+  }
+  if (!OUTBOX_EVENT_UUID_RE.test(str)) {
+    throw new Error(`削除ジャーナル event_id の UUID 形式が不正です: ${String(rawEventId)}`);
+  }
+  return str;
+}
 
 function matchesCreatedAt(dbCreatedAt, expectedCreatedAt, deletedAt) {
   if (expectedCreatedAt !== null && expectedCreatedAt !== undefined && String(expectedCreatedAt).trim() !== '') {
@@ -287,7 +304,7 @@ function createBoardDb(options = {}) {
       }
     }
 
-    // 同一 user_version=5 の既存ローカル開発DB等にも delete_journal_outbox を冪等保証
+    // 同一 user_version=5 の既存ローカル開発DB等にも delete_journal_outbox（および event_id 列）を冪等保証
     const outboxTableExists = sqlite
       .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'delete_journal_outbox'")
       .get();
@@ -296,6 +313,7 @@ function createBoardDb(options = {}) {
         BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS delete_journal_outbox (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
+          event_id TEXT NOT NULL UNIQUE,
           action TEXT NOT NULL CHECK(action IN (
             'admin_delete_post',
             'admin_purge_thread',
@@ -320,6 +338,35 @@ function createBoardDb(options = {}) {
           ON delete_journal_outbox(flushed_at, id);
         COMMIT;
       `);
+    } else {
+      const outboxColumns = sqlite.prepare('PRAGMA table_info(delete_journal_outbox);').all();
+      if (outboxColumns.length > 0 && !outboxColumns.some((col) => col.name === 'event_id')) {
+        sqlite.exec('BEGIN IMMEDIATE;');
+        try {
+          const lockedOutboxColumns = sqlite.prepare('PRAGMA table_info(delete_journal_outbox);').all();
+          if (!lockedOutboxColumns.some((col) => col.name === 'event_id')) {
+            sqlite.exec('ALTER TABLE delete_journal_outbox ADD COLUMN event_id TEXT;');
+            const missingRows = sqlite
+              .prepare("SELECT id FROM delete_journal_outbox WHERE event_id IS NULL OR TRIM(event_id) = ''")
+              .all();
+            const backfillStmt = sqlite.prepare('UPDATE delete_journal_outbox SET event_id = ? WHERE id = ?');
+            for (const row of missingRows) {
+              backfillStmt.run(crypto.randomUUID(), row.id);
+            }
+            sqlite.exec(
+              'CREATE UNIQUE INDEX IF NOT EXISTS idx_delete_journal_outbox_event_id ON delete_journal_outbox(event_id);'
+            );
+          }
+          sqlite.exec('COMMIT;');
+        } catch (outboxMigErr) {
+          try {
+            sqlite.exec('ROLLBACK;');
+          } catch {
+            // ロールバック失敗時は元の例外を優先
+          }
+          throw outboxMigErr;
+        }
+      }
     }
 
     // -----------------------------------------------------------------
@@ -965,13 +1012,22 @@ function createBoardDb(options = {}) {
 
       insertDeleteJournalOutbox: sqlite.prepare(`
         INSERT INTO delete_journal_outbox (
-          action, thread_id, thread_created_at, post_ids_json, post_refs_json, assets_json, deleted_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+          event_id, action, thread_id, thread_created_at, post_ids_json, post_refs_json, assets_json, deleted_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `),
+
+      insertFlushedDeleteJournalOutbox: sqlite.prepare(`
+        INSERT INTO delete_journal_outbox (
+          event_id, action, thread_id, thread_created_at, post_ids_json, post_refs_json, assets_json, deleted_at, flushed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(event_id) DO UPDATE SET
+          flushed_at = COALESCE(delete_journal_outbox.flushed_at, excluded.flushed_at)
       `),
 
       listPendingDeleteJournalOutbox: sqlite.prepare(`
         SELECT
           id,
+          event_id,
           action,
           thread_id,
           thread_created_at,
@@ -1292,8 +1348,10 @@ function createBoardDb(options = {}) {
       const postIds = cleanRefs.map((r) => r.id);
       const cleanAssets = Array.from(new Set((assets || []).map((aid) => validateMediaAssetId(aid))));
       const utcDeletedAt = normalizeUtcIso(deletedAt);
+      const eventId = crypto.randomUUID().toLowerCase();
 
       const info = stmts.insertDeleteJournalOutbox.run(
+        eventId,
         action,
         cleanThreadId,
         cleanThreadCreatedAt,
@@ -3330,6 +3388,7 @@ function createBoardDb(options = {}) {
         const safeLimit = Math.max(1, Math.min(1000, Number(limit) || 200));
         return stmts.listPendingDeleteJournalOutbox.all(safeLimit).map((row) => ({
           id: Number(row.id),
+          eventId: row.event_id ? String(row.event_id).toLowerCase() : null,
           action: String(row.action),
           threadId: row.thread_id === null || row.thread_id === undefined ? null : Number(row.thread_id),
           threadCreatedAt: row.thread_created_at ? String(row.thread_created_at) : null,
@@ -3400,8 +3459,20 @@ function createBoardDb(options = {}) {
               created_at: null,
             }));
         const assets = Array.isArray(entry?.assets)
-          ? entry.assets.map((aid) => validateMediaAssetId(aid))
+          ? Array.from(new Set(entry.assets.map((aid) => validateMediaAssetId(aid))))
           : [];
+        const cleanThreadId =
+          threadId !== null && threadId !== undefined && String(threadId).trim() !== ''
+            ? parsePositiveInt(threadId, 'スレッドID')
+            : null;
+        const cleanThreadCreatedAt =
+          threadCreatedAt !== null && threadCreatedAt !== undefined && String(threadCreatedAt).trim() !== ''
+            ? String(threadCreatedAt).trim()
+            : null;
+        const utcDeletedAt = deletedAt ? normalizeUtcIso(deletedAt) : utcNowIso;
+        const cleanEventId = normalizeOutboxEventId(
+          entry?.event_id !== undefined ? entry.event_id : (entry?.eventId ?? null)
+        );
 
         return runInTransaction(() => {
           let softDeletedPosts = 0;
@@ -3525,6 +3596,22 @@ function createBoardDb(options = {}) {
             if (dr.detachedPostLinks > 0 || dr.markedDeleting) {
               detachedMediaCount += 1;
             }
+          }
+
+          // リストア先DBでもリプレイ済み event_id を flushed 記録し、再復元時の古いジャーナル持ち込みを検知可能にする
+          if (cleanEventId !== null) {
+            const sortedPostIds = Array.from(new Set(refs.map((r) => r.id))).sort((a, b) => a - b);
+            stmts.insertFlushedDeleteJournalOutbox.run(
+              cleanEventId,
+              action,
+              cleanThreadId,
+              cleanThreadCreatedAt,
+              JSON.stringify(sortedPostIds),
+              JSON.stringify(refs),
+              JSON.stringify(assets),
+              utcDeletedAt,
+              utcNowIso
+            );
           }
 
           return {
