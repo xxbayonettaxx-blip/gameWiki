@@ -1,14 +1,14 @@
-# Basic Board (v1.0.1)
+# Basic Board (v1.3.0)
 
-ツリー形式の返信コメント、日替わりID（`HMAC-SHA256`）、論理削除によるツリー維持、およびCUD（色覚多様性）配慮カラーパレット・文字サイズ・コントラスト切替を備えた汎用小規模掲示板です。
+ツリー形式の返信コメント、日替わりID（`HMAC-SHA256`）、論理削除によるツリー維持、CUD（色覚多様性）配慮カラーパレット・文字サイズ・コントラスト切替、会員認証・Web管理画面MVP・画像投稿MVP（静止画1枚・EXIF完全除去WebP変換・省データ3モード・v5一体バックアップ＆削除記録ハッシュ連鎖）を備えた汎用小規模掲示板です。
 
 ---
 
 ## 1. 動作環境・技術構成
 
-- **Node.js**: `v24.x`（実測検証版: `v24.22.1` / `package.json` の `engines.node` も `>=24.0.0 <25.0.0` に設定。`--env-file-if-exists` とフラグ不要の `node:sqlite` を使用）
-- **外部npm依存パッケージ**: **なし（0個）**
-  - HTTPサーバー（`node:http`）、SQLite接続（`node:sqlite`）、暗号処理（`node:crypto`）、自動テスト（`node:test`, `node:assert/strict`）、環境変数読込（`--env-file-if-exists=.env`）のすべてをNode.js公式標準機能のみで構成し、サプライチェーン攻撃リスクと保守コストを最小化しています。
+- **Node.js**: `v24.x`（実測検証版: `v24.22.3` / `package.json` の `engines.node` も `>=24.0.0 <25.0.0` に設定。`--env-file-if-exists` とフラグ不要の `node:sqlite` を使用）
+- **外部npm依存パッケージ**: **`sharp@0.35.6`（画像検証・EXIF除去・WebP再エンコード専用、1パッケージのみ `package-lock.json` で版固定）**
+  - 画像処理以外のHTTPサーバー（`node:http`）、SQLite接続（`node:sqlite`）、暗号処理（`node:crypto`）、自動テスト（`node:test`, `node:assert/strict`）、環境変数読込（`--env-file-if-exists=.env`）のすべてはNode.js公式標準機能のみで構成し、サプライチェーン攻撃リスクと保守コストを最小化しています。
 - **画面構成（上から順）**:
   - カテゴリ選択（PC時は左サイドバー、モバイル時は上部カード）
   - メイン領域：①スレッド選択 ＞ ②スレッドタイトル ＞ ③ピン留めされた通常投稿・返信ツリー（該当投稿がある時のみ表示） ＞ ④通常投稿・返信ツリー
