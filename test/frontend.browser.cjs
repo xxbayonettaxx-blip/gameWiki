@@ -3313,6 +3313,127 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
     assert.equal(await evaluate("(window.__cspViolations || []).length"), 0);
   });
 
+  await t.test('Phase 3-5a 回帰 (P2): 非同期画像読込み中の送信抑止・取消後文字投稿・スレッド切替時の別スレ非混入を検証する', async () => {
+    const p2PngPath = path.join(profile, 'sample_p2_delay.png');
+    const p2PngBuf = await sharp({
+      create: { width: 120, height: 120, channels: 3, background: { r: 30, g: 160, b: 140 } },
+    })
+      .png()
+      .toBuffer();
+    fs.writeFileSync(p2PngPath, p2PngBuf);
+
+    const setField = async (selector, value) => {
+      await evaluate(
+        `document.querySelector(${JSON.stringify(selector)}).value = ${JSON.stringify(value)};` +
+          `document.querySelector(${JSON.stringify(selector)}).dispatchEvent(new Event('input', { bubbles: true }));`
+      );
+    };
+    const attachInputFile = async (filePath) => {
+      const doc = await send('DOM.getDocument', { depth: -1 });
+      const node = await send('DOM.querySelector', {
+        nodeId: doc.root.nodeId,
+        selector: '#media-file-input',
+      });
+      assert.ok(node.nodeId > 0, '#media-file-input ノードが必要です');
+      await send('DOM.setFileInputFiles', {
+        nodeId: node.nodeId,
+        files: [filePath],
+      });
+    };
+
+    await send('Page.navigate', { url: url + '?p2Delay=1#thread-1' });
+    await waitFor("document.querySelector('#thread-title')?.textContent === '雑談' && document.querySelector('#auth-open-label')?.textContent === 'race_reg_user'");
+
+    await evaluate(`
+      (() => {
+        const origArrayBuffer = File.prototype.arrayBuffer;
+        window.__origFileArrayBuffer = origArrayBuffer;
+        window.__readStarted = 0;
+        window.__pendingReadResolvers = [];
+        window.__resolveAllPendingReads = () => {
+          const list = window.__pendingReadResolvers.splice(0);
+          for (const fn of list) fn();
+        };
+        File.prototype.arrayBuffer = function delayedArrayBuffer() {
+          window.__readStarted += 1;
+          const p = origArrayBuffer.apply(this, arguments);
+          return new Promise((resolve, reject) => {
+            window.__pendingReadResolvers.push(() => {
+              p.then(resolve, reject);
+            });
+          });
+        };
+      })()
+    `);
+
+    try {
+      // 1. スレッド1で画像選択 → 読込み完了前は送信抑止・取消後に文字のみ送信できること
+      const initialTh1Count = db.getThreadDetail(1).posts.length;
+      await click('#write-comment');
+      await waitFor("document.querySelector('#composer-drawer').classList.contains('is-open')");
+      await setField('#comment-body', 'P2読込み取消後の文字のみ投稿');
+      await attachInputFile(p2PngPath);
+
+      await waitFor("window.__readStarted === 1 && !document.querySelector('#composer-media-preview').hidden");
+      assert.ok(
+        (await evaluate("document.querySelector('#composer-media-meta').textContent")).includes('画像を読み込み中')
+      );
+      assert.equal(await evaluate("document.querySelector('#submit-button').disabled"), true);
+
+      // disabled 状態のため click() / requestSubmit() いずれでも投稿されないこと
+      await evaluate("document.querySelector('#comment-form').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }))");
+      assert.equal(db.getThreadDetail(1).posts.length, initialTh1Count);
+
+      // 「添付を取り消す」で読込みを中止し、遅延完了させても添付されず文字投稿できること
+      await click('#media-remove-btn');
+      await waitFor("document.querySelector('#composer-media-preview').hidden && document.querySelector('#submit-button').disabled === false");
+      await evaluate("window.__resolveAllPendingReads()");
+      await waitFor("window.__pendingReadResolvers.length === 0");
+      assert.equal(await evaluate("document.querySelector('#composer-media-preview').hidden"), true);
+
+      await evaluate("document.querySelector('#comment-form').requestSubmit()");
+      await waitFor("!document.querySelector('#composer-drawer').classList.contains('is-open') && document.querySelector('#comments')?.textContent.includes('P2読込み取消後の文字のみ投稿')");
+      const savedTextOnly = db.getThreadDetail(1).posts.find((p) => p.content === 'P2読込み取消後の文字のみ投稿');
+      assert.ok(savedTextOnly);
+      assert.equal(savedTextOnly.attachments.length, 0);
+
+      // 2. スレッド1で画像選択し、読込み完了前にスレッド2へ切替 → 切替先へは移らず元スレッド1の下書きに保持されること
+      await click('#write-comment');
+      await waitFor("document.querySelector('#composer-drawer').classList.contains('is-open')");
+      await setField('#comment-body', 'スレッド1の元下書き');
+      await attachInputFile(p2PngPath);
+      await waitFor("window.__readStarted === 2 && document.querySelector('#submit-button').disabled === true");
+
+      await switchThread(2, '質問、初心者質問');
+      assert.equal(await evaluate("document.querySelector('#composer-media-preview').hidden"), true);
+      assert.equal(await evaluate("document.querySelector('#submit-button').disabled"), false);
+
+      // 別スレッド表示中に読込みを完了させても、別スレッドの下書き・プレビューに一切混入しないこと
+      await evaluate("window.__resolveAllPendingReads()");
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(await evaluate("document.querySelector('#thread-title')?.textContent"), '質問、初心者質問');
+      assert.equal(await evaluate("document.querySelector('#composer-media-preview').hidden"), true);
+      assert.equal(await evaluate("document.querySelector('#composer-media-thumb').hasAttribute('src')"), false);
+
+      // 元のスレッド1へ戻すと、選択していた画像のプレビューが正しく復元されること
+      await switchThread(1, '雑談');
+      await waitFor("!document.querySelector('#composer-media-preview').hidden");
+      assert.equal(await evaluate("document.querySelector('#comment-body').value"), 'スレッド1の元下書き');
+      assert.ok(
+        (await evaluate("document.querySelector('#composer-media-thumb').getAttribute('src') || ''")).startsWith('blob:')
+      );
+      assert.equal(await evaluate("document.querySelector('#submit-button').disabled"), false);
+      assert.equal(await evaluate("(window.__cspViolations || []).length"), 0);
+    } finally {
+      await evaluate(`
+        if (window.__origFileArrayBuffer) {
+          File.prototype.arrayBuffer = window.__origFileArrayBuffer;
+          delete window.__origFileArrayBuffer;
+        }
+      `);
+    }
+  });
+
   if (process.env.FRONTEND_ARTIFACT_DIR) {
     fs.mkdirSync(process.env.FRONTEND_ARTIFACT_DIR, { recursive: true });
     const screenshot = await send('Page.captureScreenshot', { format: 'png' });
