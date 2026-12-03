@@ -52,6 +52,8 @@
     revealedMediaIds: new Set(),
     lightboxTriggerEl: null,
     lightboxAsset: null,
+    lightboxFullscreen: false,
+    lightboxActualSize: false,
     composerOpen: false,
     composerTriggerEl: null,
     composerTriggerSelector: null,
@@ -227,6 +229,8 @@
   // 3. 上からスライド展開する「表示設定シート」＆ モーダル/非モーダル境界制御（R5）
   // -------------------------------------------------------------------
   const DESKTOP_MEDIA = window.matchMedia('(min-width: 760px)');
+  // スマホ横画面では最初から Lightbox を全画面化して閲覧領域を確保する
+  const LANDSCAPE_MOBILE_MEDIA = window.matchMedia('(orientation: landscape) and (max-height: 540px)');
   const BACKGROUND_SELECTORS = ['.skip-link', 'header.masthead', '.site-shell', '#fab-write'];
 
   function syncOverlayAccessibility() {
@@ -1338,11 +1342,46 @@
     lbImg.src = mediaUrl(att.assetId, variantName);
   }
 
+  // Lightbox の全画面・原寸大(1:1)表示状態を DOM クラスとボタン ARIA 属性へ反映する
+  function syncLightboxView() {
+    const dialog = $('#image-lightbox');
+    if (dialog) {
+      dialog.classList.toggle('is-fullscreen', state.lightboxFullscreen);
+      dialog.classList.toggle('is-actual-size', state.lightboxActualSize);
+    }
+    const fsBtn = $('#lightbox-fullscreen-btn');
+    if (fsBtn) {
+      fsBtn.setAttribute('aria-pressed', String(state.lightboxFullscreen));
+      fsBtn.textContent = state.lightboxFullscreen ? '通常表示' : '全画面';
+      fsBtn.setAttribute(
+        'aria-label',
+        state.lightboxFullscreen ? '通常のダイアログ表示に戻す' : '全画面表示にする'
+      );
+    }
+    const actualBtn = $('#lightbox-actual-btn');
+    if (actualBtn) {
+      actualBtn.setAttribute('aria-pressed', String(state.lightboxActualSize));
+      actualBtn.textContent = state.lightboxActualSize ? '画面に合わせる' : '原寸大';
+      actualBtn.setAttribute(
+        'aria-label',
+        state.lightboxActualSize ? '画面サイズに合わせて縮小表示する' : '原寸大（1:1）で表示する'
+      );
+    }
+  }
+
   function openLightbox(att, triggerEl) {
     const dialog = $('#image-lightbox');
     if (!dialog || !att) return;
     state.lightboxTriggerEl = triggerEl || document.activeElement;
     state.lightboxAsset = att;
+    state.lightboxActualSize = false;
+    state.lightboxFullscreen = LANDSCAPE_MOBILE_MEDIA.matches;
+    syncLightboxView();
+    const lbStage = $('#lightbox-stage');
+    if (lbStage) {
+      lbStage.scrollTop = 0;
+      lbStage.scrollLeft = 0;
+    }
 
     const info = resolveAttachmentVariants(att);
     const cleanAlt = typeof att.altText === 'string' ? att.altText.trim() : '';
@@ -2773,6 +2812,24 @@
         loadLightboxImage(state.lightboxAsset);
       }
     });
+    $('#lightbox-fullscreen-btn')?.addEventListener('click', () => {
+      state.lightboxFullscreen = !state.lightboxFullscreen;
+      syncLightboxView();
+    });
+    $('#lightbox-actual-btn')?.addEventListener('click', () => {
+      state.lightboxActualSize = !state.lightboxActualSize;
+      syncLightboxView();
+      if (!state.lightboxActualSize && lightboxStage) {
+        lightboxStage.scrollTop = 0;
+        lightboxStage.scrollLeft = 0;
+      }
+    });
+    LANDSCAPE_MOBILE_MEDIA.addEventListener?.('change', (e) => {
+      if (lightboxDialog?.open && e.matches) {
+        state.lightboxFullscreen = true;
+        syncLightboxView();
+      }
+    });
     $('#lightbox-close')?.addEventListener('click', closeLightbox);
     lightboxDialog?.addEventListener('click', (e) => {
       if (e.target === lightboxDialog) {
@@ -2788,6 +2845,9 @@
       }
       if (lightboxError) lightboxError.hidden = true;
       state.lightboxAsset = null;
+      state.lightboxFullscreen = false;
+      state.lightboxActualSize = false;
+      syncLightboxView();
       const restoreTarget = state.lightboxTriggerEl;
       state.lightboxTriggerEl = null;
       if (restoreTarget && document.contains(restoreTarget)) {

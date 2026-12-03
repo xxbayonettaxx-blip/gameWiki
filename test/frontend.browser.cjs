@@ -3434,6 +3434,144 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
     }
   });
 
+  await t.test('Phase 3-5b 前 UI/UX (3項目): 赤系取消ボタン・スマホ余白非重なり・Lightbox全画面/原寸大/横画面自動全画面', async () => {
+    const uiPngPath = path.join(profile, 'sample_uiux_3items.png');
+    const uiPngBuf = await sharp({
+      create: { width: 160, height: 120, channels: 3, background: { r: 80, g: 120, b: 200 } },
+    })
+      .png()
+      .toBuffer();
+    fs.writeFileSync(uiPngPath, uiPngBuf);
+
+    const attachInputFile = async (filePath) => {
+      const doc = await send('DOM.getDocument', { depth: -1 });
+      const node = await send('DOM.querySelector', {
+        nodeId: doc.root.nodeId,
+        selector: '#media-file-input',
+      });
+      assert.ok(node.nodeId > 0, '#media-file-input ノードが必要です');
+      await send('DOM.setFileInputFiles', {
+        nodeId: node.nodeId,
+        files: [filePath],
+      });
+    };
+
+    try {
+      // 1. スマホ縦 & ソフトキーボード想定の短高画面で、本文欄と画像添付枠が重ならず隙間が保たれ、取消ボタンが赤系であること
+      await send('Emulation.setDeviceMetricsOverride', { width: 375, height: 667, deviceScaleFactor: 2, mobile: true });
+      await send('Page.navigate', { url: url + '?uiuxMedia=1#thread-1' });
+      await waitFor("document.querySelector('#thread-title')?.textContent === '雑談' && document.querySelectorAll('#comments .post-media-reveal-btn, #comments .post-media-zoom-btn').length > 0");
+
+      await click('#write-comment');
+      await waitFor("document.querySelector('#composer-drawer').classList.contains('is-open')");
+      await attachInputFile(uiPngPath);
+      await waitFor("!document.querySelector('#composer-media-preview').hidden");
+
+      const removeBtnStyle = await evaluate(`(() => {
+        const btn = document.querySelector('#media-remove-btn');
+        const cs = getComputedStyle(btn);
+        return {
+          hasDanger: btn.classList.contains('button-danger'),
+          color: cs.color,
+          borderTopColor: cs.borderTopColor,
+        };
+      })()`);
+      assert.equal(removeBtnStyle.hasDanger, true);
+      const parseRgb = (s) => (s.match(/\d+/g) || []).slice(0, 3).map(Number);
+      const [cr, cg, cb] = parseRgb(removeBtnStyle.color);
+      assert.ok(cr > cg && cr > cb, `取消ボタン文字色が赤系であること: ${removeBtnStyle.color}`);
+
+      const gapPortrait = await evaluate(`(() => {
+        const bodyRect = document.querySelector('#comment-body').getBoundingClientRect();
+        const mediaRect = document.querySelector('#composer-media-section').getBoundingClientRect();
+        return Math.round((mediaRect.top - bodyRect.bottom) * 100) / 100;
+      })()`);
+      assert.ok(gapPortrait >= 8, `スマホ縦で本文欄と画像枠の間に >=8px の隙間があること (実測 ${gapPortrait}px)`);
+
+      await send('Emulation.setDeviceMetricsOverride', { width: 375, height: 420, deviceScaleFactor: 2, mobile: true });
+      await new Promise((r) => setTimeout(r, 80));
+      const gapShort = await evaluate(`(() => {
+        const bodyRect = document.querySelector('#comment-body').getBoundingClientRect();
+        const mediaRect = document.querySelector('#composer-media-section').getBoundingClientRect();
+        return Math.round((mediaRect.top - bodyRect.bottom) * 100) / 100;
+      })()`);
+      assert.ok(gapShort >= 8, `短高(ソフトキーボード想定)でも本文欄と画像枠が重ならないこと (実測 ${gapShort}px)`);
+
+      await click('#media-remove-btn');
+      await waitFor("document.querySelector('#composer-media-preview').hidden");
+      await click('#composer-close');
+      await waitFor("!document.querySelector('#composer-drawer').classList.contains('is-open')");
+
+      // 2. PC では通常表示で開き、「全画面」「原寸大(1:1)」の切替・解除・Esc 復帰ができること
+      await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+      const hasReveal = await evaluate("Boolean(document.querySelector('#comments .post-media-reveal-btn'))");
+      if (hasReveal) {
+        await click('#comments .post-media-reveal-btn');
+      }
+      await waitFor("document.querySelector('#comments .post-media-zoom-btn') && document.querySelector('#comments img.post-media-img')?.naturalWidth > 0");
+      await click('#comments .post-media-zoom-btn');
+      await waitFor("document.querySelector('#image-lightbox').open && document.querySelector('#lightbox-img').naturalWidth > 0");
+
+      const initialLb = await evaluate(`({
+        fs: document.querySelector('#image-lightbox').classList.contains('is-fullscreen'),
+        actual: document.querySelector('#image-lightbox').classList.contains('is-actual-size'),
+        fsPressed: document.querySelector('#lightbox-fullscreen-btn').getAttribute('aria-pressed'),
+        actualPressed: document.querySelector('#lightbox-actual-btn').getAttribute('aria-pressed'),
+      })`);
+      assert.deepEqual(initialLb, { fs: false, actual: false, fsPressed: 'false', actualPressed: 'false' });
+
+      await click('#lightbox-fullscreen-btn');
+      const afterFs = await evaluate(`({
+        fs: document.querySelector('#image-lightbox').classList.contains('is-fullscreen'),
+        fsPressed: document.querySelector('#lightbox-fullscreen-btn').getAttribute('aria-pressed'),
+        width: Math.round(document.querySelector('#image-lightbox').getBoundingClientRect().width),
+      })`);
+      assert.equal(afterFs.fs, true);
+      assert.equal(afterFs.fsPressed, 'true');
+      assert.ok(afterFs.width >= 1278, `全画面時はビューポート幅いっぱいになること (実測 ${afterFs.width})`);
+
+      await click('#lightbox-fullscreen-btn');
+      assert.equal(await evaluate("document.querySelector('#image-lightbox').classList.contains('is-fullscreen')"), false);
+
+      await click('#lightbox-actual-btn');
+      const afterActual = await evaluate(`({
+        actual: document.querySelector('#image-lightbox').classList.contains('is-actual-size'),
+        actualPressed: document.querySelector('#lightbox-actual-btn').getAttribute('aria-pressed'),
+        imgMaxWidth: getComputedStyle(document.querySelector('#lightbox-img')).maxWidth,
+      })`);
+      assert.deepEqual(afterActual, { actual: true, actualPressed: 'true', imgMaxWidth: 'none' });
+
+      await click('#lightbox-actual-btn');
+      assert.equal(await evaluate("document.querySelector('#image-lightbox').classList.contains('is-actual-size')"), false);
+
+      await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      await waitFor("!document.querySelector('#image-lightbox').open");
+      assert.ok((await evaluate("document.activeElement?.className || ''")).includes('post-media-zoom-btn'));
+
+      // 3. スマホ横画面では Lightbox を開いた瞬間から自動で全画面表示になること
+      await send('Emulation.setDeviceMetricsOverride', { width: 667, height: 375, deviceScaleFactor: 2, mobile: true });
+      await click('#comments .post-media-zoom-btn');
+      await waitFor("document.querySelector('#image-lightbox').open && document.querySelector('#lightbox-img').naturalWidth > 0");
+      const landscapeLb = await evaluate(`({
+        fs: document.querySelector('#image-lightbox').classList.contains('is-fullscreen'),
+        fsPressed: document.querySelector('#lightbox-fullscreen-btn').getAttribute('aria-pressed'),
+        width: Math.round(document.querySelector('#image-lightbox').getBoundingClientRect().width),
+      })`);
+      assert.equal(landscapeLb.fs, true);
+      assert.equal(landscapeLb.fsPressed, 'true');
+      assert.ok(landscapeLb.width >= 665, `スマホ横画面は最初から全画面表示になること (実測 ${landscapeLb.width})`);
+
+      await click('#lightbox-close');
+      await waitFor("!document.querySelector('#image-lightbox').open && !document.querySelector('#image-lightbox').classList.contains('is-fullscreen')");
+      assert.equal(await evaluate("document.querySelector('#image-lightbox').classList.contains('is-fullscreen')"), false);
+      assert.ok((await evaluate("document.activeElement?.className || ''")).includes('post-media-zoom-btn'));
+      assert.equal(await evaluate("(window.__cspViolations || []).length"), 0);
+    } finally {
+      await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+    }
+  });
+
   if (process.env.FRONTEND_ARTIFACT_DIR) {
     fs.mkdirSync(process.env.FRONTEND_ARTIFACT_DIR, { recursive: true });
     const screenshot = await send('Page.captureScreenshot', { format: 'png' });

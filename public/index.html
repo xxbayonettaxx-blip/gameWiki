@@ -555,7 +555,7 @@
             <img id="composer-media-thumb" class="composer-media-thumb" alt="添付予定画像のプレビュー">
             <div class="composer-media-meta-col">
               <p id="composer-media-meta" class="composer-media-meta"></p>
-              <button type="button" id="media-remove-btn" class="button-secondary button-small">添付を取り消す</button>
+              <button type="button" id="media-remove-btn" class="button-danger button-small">添付を取り消す</button>
             </div>
           </div>
           <label class="composer-alt-field" for="media-alt-input">
@@ -607,7 +607,11 @@
     <div class="lightbox-surface">
       <div class="lightbox-header">
         <p id="lightbox-caption" class="lightbox-caption"></p>
-        <button class="icon-button" type="button" id="lightbox-close" aria-label="画像プレビューを閉じる">×</button>
+        <div class="lightbox-actions">
+          <button type="button" id="lightbox-actual-btn" class="button-secondary button-small lightbox-tool-btn" aria-pressed="false" aria-label="原寸大（1:1）で表示する">原寸大</button>
+          <button type="button" id="lightbox-fullscreen-btn" class="button-secondary button-small lightbox-tool-btn" aria-pressed="false" aria-label="全画面表示にする">全画面</button>
+          <button class="icon-button" type="button" id="lightbox-close" aria-label="画像プレビューを閉じる">×</button>
+        </div>
       </div>
       <div id="lightbox-stage" class="lightbox-stage">
         <img id="lightbox-img" class="lightbox-img" alt="">
