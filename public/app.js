@@ -906,7 +906,9 @@
           : state.isSubmitting && state.uploadAbortCtrl
             ? '変換・アップロード中...'
             : '送信時にアップロード';
-        metaEl.textContent = `${state.mediaDraft.file.name} (${formatMediaBytes(state.mediaDraft.file.size)}) · ${statusLabel}`;
+        const draftName = state.mediaDraft.fileName || state.mediaDraft.file?.name || '画像';
+        const draftSize = state.mediaDraft.buffer?.byteLength ?? state.mediaDraft.file?.size ?? 0;
+        metaEl.textContent = `${draftName} (${formatMediaBytes(draftSize)}) · ${statusLabel}`;
       }
       if (altInput && document.activeElement !== altInput) {
         altInput.value = state.mediaDraft.altText || '';
@@ -934,7 +936,46 @@
     }
   }
 
+  let mediaSelectSeq = 0;
+
+  // 画像バイト列の先頭シグネチャから MIME を補完判定する（Android Chrome 等で file.type が空になる場合への対策）
+  function detectImageMimeFromBytes(bytes, fallbackMime = '') {
+    if (bytes && bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+      return 'image/jpeg';
+    }
+    if (
+      bytes &&
+      bytes.length >= 8 &&
+      bytes[0] === 0x89 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x4e &&
+      bytes[3] === 0x47 &&
+      bytes[4] === 0x0d &&
+      bytes[5] === 0x0a &&
+      bytes[6] === 0x1a &&
+      bytes[7] === 0x0a
+    ) {
+      return 'image/png';
+    }
+    if (
+      bytes &&
+      bytes.length >= 12 &&
+      bytes[0] === 0x52 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x46 &&
+      bytes[8] === 0x57 &&
+      bytes[9] === 0x45 &&
+      bytes[10] === 0x42 &&
+      bytes[11] === 0x50
+    ) {
+      return 'image/webp';
+    }
+    return ALLOWED_UPLOAD_MIME_TYPES.has(fallbackMime) ? fallbackMime : '';
+  }
+
   function clearMediaDraft({ revoke = true, restoreFocusToPick = false } = {}) {
+    mediaSelectSeq += 1;
     if (state.uploadAbortCtrl) {
       state.uploadAbortCtrl.abort();
       state.uploadAbortCtrl = null;
@@ -957,18 +998,12 @@
     }
   }
 
-  function handleMediaFileSelected(file) {
+  async function handleMediaFileSelected(file) {
     state.mediaError = '';
     if (!file) return;
+    const seq = ++mediaSelectSeq;
     if (!canUseImageUpload()) {
       state.mediaError = '現在は画像を添付できません。';
-      syncComposerMediaUI();
-      return;
-    }
-    if (!ALLOWED_UPLOAD_MIME_TYPES.has(file.type)) {
-      const fileInput = $('#media-file-input');
-      if (fileInput) fileInput.value = '';
-      state.mediaError = 'JPEG・PNG・WebP の静止画のみ添付できます（SVG・非対応形式は不可）。';
       syncComposerMediaUI();
       return;
     }
@@ -980,10 +1015,51 @@
       return;
     }
 
+    // Android Chrome 等では content:// URI 由来の File を直接 fetch(body) すると送信時に失敗する場合があるため、
+    // 選択時点でメモリへ読み込んで独立したメモリ Blob として保持する。
+    let rawBuffer;
+    try {
+      rawBuffer = await file.arrayBuffer();
+    } catch {
+      if (seq !== mediaSelectSeq) return;
+      const fileInput = $('#media-file-input');
+      if (fileInput) fileInput.value = '';
+      state.mediaError = '選択した画像を読み込めませんでした。もう一度画像を選び直してください。';
+      syncComposerMediaUI();
+      return;
+    }
+
+    if (seq !== mediaSelectSeq) return;
+    if (!canUseImageUpload()) {
+      state.mediaError = '現在は画像を添付できません。';
+      syncComposerMediaUI();
+      return;
+    }
+    if (!rawBuffer || rawBuffer.byteLength <= 0 || rawBuffer.byteLength > MAX_MEDIA_UPLOAD_BYTES) {
+      const fileInput = $('#media-file-input');
+      if (fileInput) fileInput.value = '';
+      state.mediaError = '画像ファイルサイズは 5 MiB 以内にしてください。';
+      syncComposerMediaUI();
+      return;
+    }
+
+    const resolvedMime = detectImageMimeFromBytes(new Uint8Array(rawBuffer), file.type);
+    if (!ALLOWED_UPLOAD_MIME_TYPES.has(resolvedMime)) {
+      const fileInput = $('#media-file-input');
+      if (fileInput) fileInput.value = '';
+      state.mediaError = 'JPEG・PNG・WebP の静止画のみ添付できます（SVG・非対応形式は不可）。';
+      syncComposerMediaUI();
+      return;
+    }
+
+    const inMemoryBlob = new Blob([rawBuffer], { type: resolvedMime });
     revokeMediaDraftUrl(state.mediaDraft);
-    const objectUrl = URL.createObjectURL(file);
+    const objectUrl = URL.createObjectURL(inMemoryBlob);
     state.mediaDraft = {
-      file,
+      file: inMemoryBlob,
+      fileName: file.name || '画像',
+      mimeType: resolvedMime,
+      buffer: rawBuffer,
       objectUrl,
       altText: '',
       assetId: null,
@@ -1877,15 +1953,19 @@
           const upCtrl = new AbortController();
           state.uploadAbortCtrl = upCtrl;
           syncComposerMediaUI();
+          const uploadMime = submitMediaDraft.mimeType || submitMediaDraft.file?.type || 'application/octet-stream';
+          const uploadBody = submitMediaDraft.buffer
+            ? new Uint8Array(submitMediaDraft.buffer)
+            : submitMediaDraft.file;
           const upRes = await fetch('api/media/upload', {
             method: 'POST',
             credentials: 'same-origin',
             signal: upCtrl.signal,
             headers: {
-              'Content-Type': submitMediaDraft.file.type,
+              'Content-Type': uploadMime,
               Accept: 'application/json',
             },
-            body: submitMediaDraft.file,
+            body: uploadBody,
           });
           state.uploadAbortCtrl = null;
           const upData = await upRes.json().catch(() => ({}));
