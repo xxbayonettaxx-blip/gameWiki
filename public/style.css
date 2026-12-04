@@ -2567,7 +2567,7 @@ dialog::backdrop {
   object-fit: none;
   margin: 0 auto;
 }
-/* スマホ横画面＋全画面時は上下バーを非表示にして縦 100dvh を全面使用し、操作ボタンを右下へフロート配置 */
+/* スマホ横画面＋全画面時は上下バーと原寸大ボタンを非表示にして縦 100dvh を全面使用し、右上に赤系×・右下に通常表示のみ配置 */
 @media (orientation: landscape) and (max-height: 540px) {
   .image-lightbox.is-fullscreen .lightbox-surface {
     position: relative;
@@ -2598,26 +2598,49 @@ dialog::backdrop {
     display: none;
   }
   .image-lightbox.is-fullscreen .lightbox-actions {
+    position: static;
+    display: block;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+  .image-lightbox.is-fullscreen #lightbox-actual-btn {
+    display: none;
+  }
+  .image-lightbox.is-fullscreen #lightbox-fullscreen-btn {
     position: absolute;
     right: max(10px, env(safe-area-inset-right));
     bottom: max(10px, env(safe-area-inset-bottom));
-    z-index: 5;
-    padding: 4px 6px;
-    gap: 6px;
-    border-radius: 10px;
-    background: var(--surface);
-    border: 1px solid var(--line);
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.32);
-  }
-  .image-lightbox.is-fullscreen .lightbox-tool-btn {
-    min-height: 32px;
-    padding: 0 10px;
-    font-size: 11px;
+    z-index: 6;
+    min-height: 34px;
+    padding: 0 12px;
+    font-size: 11.5px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
   }
   .image-lightbox.is-fullscreen #lightbox-close {
-    min-width: 32px;
-    min-height: 32px;
-    font-size: 19px;
+    position: absolute;
+    top: max(10px, env(safe-area-inset-top));
+    right: max(10px, env(safe-area-inset-right));
+    z-index: 6;
+    min-width: 36px;
+    min-height: 36px;
+    font-size: 20px;
+    font-weight: 700;
+    background: var(--danger-bg);
+    color: var(--danger-ink);
+    border: 1.5px solid var(--danger-line);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  }
+  .image-lightbox.is-fullscreen #lightbox-close:hover {
+    background: var(--danger-line);
+    color: #ffffff;
+    border-color: var(--danger-line);
+  }
+  :root[data-theme="dark"] .image-lightbox.is-fullscreen #lightbox-close:hover,
+  :root[data-theme="ud-dark"] .image-lightbox.is-fullscreen #lightbox-close:hover {
+    color: #191625;
   }
 }
 .lightbox-error {

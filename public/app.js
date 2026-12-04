@@ -2814,6 +2814,9 @@
     });
     $('#lightbox-fullscreen-btn')?.addEventListener('click', () => {
       state.lightboxFullscreen = !state.lightboxFullscreen;
+      if (state.lightboxFullscreen && LANDSCAPE_MOBILE_MEDIA.matches) {
+        state.lightboxActualSize = false;
+      }
       syncLightboxView();
     });
     $('#lightbox-actual-btn')?.addEventListener('click', () => {
@@ -2827,6 +2830,7 @@
     LANDSCAPE_MOBILE_MEDIA.addEventListener?.('change', (e) => {
       if (lightboxDialog?.open && e.matches) {
         state.lightboxFullscreen = true;
+        state.lightboxActualSize = false;
         syncLightboxView();
       }
     });
