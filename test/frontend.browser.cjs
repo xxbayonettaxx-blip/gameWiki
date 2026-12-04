@@ -3525,12 +3525,22 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
         const dlg = document.querySelector('#image-lightbox');
         const stage = document.querySelector('#lightbox-stage');
         const img = document.querySelector('#lightbox-img');
+        const closeBtn = document.querySelector('#lightbox-close');
+        const dlgRect = dlg.getBoundingClientRect();
         const sRect = stage.getBoundingClientRect();
         const iRect = img.getBoundingClientRect();
+        const closeRect = closeBtn.getBoundingClientRect();
+        const clientW = document.documentElement.clientWidth;
         return {
           fs: dlg.classList.contains('is-fullscreen'),
           fsPressed: document.querySelector('#lightbox-fullscreen-btn').getAttribute('aria-pressed'),
-          width: Math.round(dlg.getBoundingClientRect().width),
+          dlgWidth: dlgRect.width,
+          dlgRight: dlgRect.right,
+          clientW,
+          dlgOverflow: getComputedStyle(dlg).overflow,
+          dlgScrollHeight: dlg.scrollHeight,
+          dlgClientHeight: dlg.clientHeight,
+          closeRightMargin: clientW - closeRect.right,
           objectFit: getComputedStyle(img).objectFit,
           wDiff: Math.abs(iRect.width - sRect.width),
           hDiff: Math.abs(iRect.height - sRect.height),
@@ -3540,7 +3550,11 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
       })()`);
       assert.equal(afterFs.fs, true);
       assert.equal(afterFs.fsPressed, 'true');
-      assert.ok(afterFs.width >= 1278, `全画面時はビューポート幅いっぱいになること (実測 ${afterFs.width})`);
+      assert.ok(Math.abs(afterFs.dlgWidth - afterFs.clientW) <= 1, `全画面時は clientWidth 一致であること (dlg=${afterFs.dlgWidth}, clientW=${afterFs.clientW})`);
+      assert.ok(afterFs.dlgRight <= afterFs.clientW + 0.5, `ルートスクロールバー領域へはみ出さないこと (right=${afterFs.dlgRight}, clientW=${afterFs.clientW})`);
+      assert.equal(afterFs.dlgOverflow, 'hidden');
+      assert.ok(afterFs.dlgScrollHeight <= afterFs.dlgClientHeight, `dialog 自体にスクロールバーが出ないこと (scroll=${afterFs.dlgScrollHeight}, client=${afterFs.dlgClientHeight})`);
+      assert.ok(afterFs.closeRightMargin >= 16, `×ボタンと右端の間に十分な余白があること (${afterFs.closeRightMargin}px)`);
       assert.equal(afterFs.objectFit, 'contain');
       assert.ok(afterFs.wDiff <= 1 && afterFs.hDiff <= 1, `全画面時は画像ボックスがステージ全体に広がること (${afterFs.wDiff}, ${afterFs.hDiff})`);
       assert.ok(afterFs.overflowX <= 1 && afterFs.overflowY <= 1, `全画面 contain 時に不要なスクロールが出ないこと (${afterFs.overflowX}, ${afterFs.overflowY})`);
@@ -3594,10 +3608,27 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
       await waitFor("!document.querySelector('#image-lightbox').open && !document.querySelector('#lightbox-img').hasAttribute('src')");
       assert.ok((await evaluate("document.activeElement?.className || ''")).includes('post-media-zoom-btn'));
 
-      // 3. スマホ横画面では Lightbox を開いた瞬間から自動で全画面 contain 表示になり、右上に赤系×・右下に通常表示のみ配置されること
+      // 3. スマホ横画面では Lightbox を開いた瞬間から自動で全画面 contain 表示になり、右上に赤系×・右下に通常表示のみ配置＆アドレスバー非表示の Fullscreen API が呼ばれること
       await send('Emulation.setDeviceMetricsOverride', { width: 667, height: 375, deviceScaleFactor: 2, mobile: true });
-      await click('#comments .post-media-zoom-btn');
-      await waitFor("document.querySelector('#image-lightbox').open && document.querySelector('#lightbox-img').naturalWidth > 0");
+      await evaluate(`(() => {
+        window.__fsSpyOrig = Element.prototype.requestFullscreen;
+        window.__fsSpyCalls = [];
+        Element.prototype.requestFullscreen = function spiedRequestFullscreen(opts) {
+          window.__fsSpyCalls.push({ className: this.className || '', navigationUI: opts?.navigationUI || null });
+          if (typeof window.__fsSpyOrig === 'function') {
+            return window.__fsSpyOrig.apply(this, arguments);
+          }
+          return Promise.resolve();
+        };
+      })()`);
+      try {
+        await click('#comments .post-media-zoom-btn');
+        await waitFor("document.querySelector('#image-lightbox').open && document.querySelector('#lightbox-img').naturalWidth > 0");
+        const fsSpyCalls = await evaluate('window.__fsSpyCalls');
+        assert.deepEqual(fsSpyCalls, [{ className: 'lightbox-surface', navigationUI: 'hide' }]);
+      } finally {
+        await evaluate(`if (window.__fsSpyOrig) { Element.prototype.requestFullscreen = window.__fsSpyOrig; delete window.__fsSpyOrig; }`);
+      }
       const landscapeLb = await evaluate(`(() => {
         const dlg = document.querySelector('#image-lightbox');
         const stage = document.querySelector('#lightbox-stage');

@@ -2448,6 +2448,14 @@ dialog::backdrop {
   gap: 10px;
   padding: 14px 16px;
   max-height: calc(100dvh - 28px);
+  box-sizing: border-box;
+  background: var(--surface);
+  color: var(--ink);
+}
+.lightbox-surface:fullscreen {
+  width: 100%;
+  height: 100%;
+  max-height: none;
 }
 .lightbox-header {
   display: flex;
@@ -2511,18 +2519,23 @@ dialog::backdrop {
 }
 /* Lightbox 全画面表示（アスペクト比を保ったまま表示領域いっぱいへ contain で拡大・縮小） */
 .image-lightbox.is-fullscreen {
-  width: 100vw;
-  max-width: 100vw;
-  height: 100dvh;
-  max-height: 100dvh;
+  position: fixed;
+  inset: 0;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  height: 100%;
+  max-height: 100%;
   margin: 0;
   border: 0;
   border-radius: 0;
+  overflow: hidden;
 }
 .image-lightbox.is-fullscreen .lightbox-surface {
-  height: 100dvh;
-  max-height: 100dvh;
-  padding: 6px 10px;
+  width: 100%;
+  height: 100%;
+  max-height: 100%;
+  padding: 8px 18px;
   gap: 6px;
 }
 .image-lightbox.is-fullscreen .lightbox-header,
