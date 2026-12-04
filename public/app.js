@@ -1374,7 +1374,7 @@
     }
   }
 
-  // Lightbox の全画面・原寸大(1:1)表示状態を DOM クラスとボタン ARIA 属性へ反映する
+  // Lightbox の全画面・等倍(1:1)表示状態を DOM クラスとボタン文言へ反映する（Label in Name 準拠で表示文字＝名前を統一）
   function syncLightboxView() {
     const dialog = $('#image-lightbox');
     if (dialog) {
@@ -1383,21 +1383,11 @@
     }
     const fsBtn = $('#lightbox-fullscreen-btn');
     if (fsBtn) {
-      fsBtn.setAttribute('aria-pressed', String(state.lightboxFullscreen));
       fsBtn.textContent = state.lightboxFullscreen ? '通常表示' : '全画面';
-      fsBtn.setAttribute(
-        'aria-label',
-        state.lightboxFullscreen ? '通常のダイアログ表示に戻す' : '全画面表示にする'
-      );
     }
     const actualBtn = $('#lightbox-actual-btn');
     if (actualBtn) {
-      actualBtn.setAttribute('aria-pressed', String(state.lightboxActualSize));
-      actualBtn.textContent = state.lightboxActualSize ? '画面に合わせる' : '原寸大';
-      actualBtn.setAttribute(
-        'aria-label',
-        state.lightboxActualSize ? '画面サイズに合わせて縮小表示する' : '原寸大（1:1）で表示する'
-      );
+      actualBtn.textContent = state.lightboxActualSize ? '画面に合わせる' : '等倍';
     }
   }
 

@@ -3287,7 +3287,7 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
     // 9. 管理画面の「画像1枚添付」表示・v1.3.0 表記・privacy.html v1.1（320px/1280px はみ出しゼロ）
     await send('Page.navigate', { url: url + 'privacy.html' });
     await waitFor("document.querySelector('.footer-version')?.textContent === 'PRIVACY POLICY v1.1'");
-    assert.ok((await evaluate("document.querySelector('.privacy-meta')?.textContent || ''")).includes('2026-12-01'));
+    assert.ok((await evaluate("document.querySelector('.privacy-meta')?.textContent || ''")).includes('2026-12-05'));
     assert.equal(await evaluate("document.documentElement.scrollWidth <= window.innerWidth"), true);
     await send('Emulation.setDeviceMetricsOverride', { width: 320, height: 640, deviceScaleFactor: 2, mobile: true });
     assert.equal(await evaluate("document.documentElement.scrollWidth <= window.innerWidth"), true);
@@ -3465,7 +3465,7 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
       await click('#write-comment');
       await waitFor("document.querySelector('#composer-drawer').classList.contains('is-open')");
       await attachInputFile(uiPngPath);
-      await waitFor("!document.querySelector('#composer-media-preview').hidden");
+      await waitFor("!document.querySelector('#composer-media-preview').hidden && ['none', 'matrix(1, 0, 0, 1, 0, 0)'].includes(getComputedStyle(document.querySelector('#composer-drawer')).transform)");
 
       const removeBtnStyle = await evaluate(`(() => {
         const btn = document.querySelector('#media-remove-btn');
@@ -3502,7 +3502,57 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
       await click('#composer-close');
       await waitFor("!document.querySelector('#composer-drawer').classList.contains('is-open')");
 
-      // 2. PC では通常表示で開き、「全画面」「原寸大(1:1)」の切替・解除・Esc 復帰ができること
+      // 1b. 全 5 テーマで「添付を取り消す」(.button-danger) の通常時・実ポインター hover 時 WCAG コントラスト比 >= 4.5 を検証
+      await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+      await click('#write-comment');
+      await waitFor("document.querySelector('#composer-drawer').classList.contains('is-open')");
+      await attachInputFile(uiPngPath);
+      await waitFor("!document.querySelector('#composer-media-preview').hidden && ['none', 'matrix(1, 0, 0, 1, 0, 0)'].includes(getComputedStyle(document.querySelector('#composer-drawer')).transform)");
+
+      const calcContrastRatio = (fgStr, bgStr) => {
+        const [r1, g1, b1] = parseRgb(fgStr);
+        const [r2, g2, b2] = parseRgb(bgStr);
+        const lum = (c) => {
+          const v = c / 255;
+          return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+        };
+        const l1 = 0.2126 * lum(r1) + 0.7152 * lum(g1) + 0.0722 * lum(b1);
+        const l2 = 0.2126 * lum(r2) + 0.7152 * lum(g2) + 0.0722 * lum(b2);
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      };
+
+      for (const themeName of ['light', 'dark', 'paper', 'ud-light', 'ud-dark']) {
+        await evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(themeName)}`);
+        await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 0, y: 0 });
+        await new Promise((r) => setTimeout(r, 20));
+        const normalInfo = await evaluate(`(() => {
+          const btn = document.querySelector('#media-remove-btn');
+          btn.scrollIntoView({ block: 'center' });
+          const cs = getComputedStyle(btn);
+          const r = btn.getBoundingClientRect();
+          return { fg: cs.color, bg: cs.backgroundColor, cx: r.left + r.width / 2, cy: r.top + r.height / 2 };
+        })()`);
+        const normalRatio = calcContrastRatio(normalInfo.fg, normalInfo.bg);
+        assert.ok(normalRatio >= 4.5, `${themeName} 通常時コントラスト不足: ${normalRatio.toFixed(2)} (${normalInfo.fg} on ${normalInfo.bg})`);
+
+        await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: normalInfo.cx, y: normalInfo.cy });
+        await new Promise((r) => setTimeout(r, 30));
+        const hoverInfo = await evaluate(`(() => {
+          const cs = getComputedStyle(document.querySelector('#media-remove-btn'));
+          return { fg: cs.color, bg: cs.backgroundColor };
+        })()`);
+        const hoverRatio = calcContrastRatio(hoverInfo.fg, hoverInfo.bg);
+        assert.notEqual(hoverInfo.bg, normalInfo.bg, `${themeName} で hover 背景色が変化すること`);
+        assert.ok(hoverRatio >= 4.5, `${themeName} hover時コントラスト不足: ${hoverRatio.toFixed(2)} (${hoverInfo.fg} on ${hoverInfo.bg})`);
+      }
+      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 0, y: 0 });
+      await evaluate("document.documentElement.dataset.theme = 'light'");
+      await click('#media-remove-btn');
+      await waitFor("document.querySelector('#composer-media-preview').hidden");
+      await click('#composer-close');
+      await waitFor("!document.querySelector('#composer-drawer').classList.contains('is-open')");
+
+      // 2. PC では通常表示で開き、「全画面」「等倍(1:1)」の切替・解除・Esc 復帰ができること
       await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
       const hasReveal = await evaluate("Boolean(document.querySelector('#comments .post-media-reveal-btn'))");
       if (hasReveal) {
@@ -3512,19 +3562,37 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
       await click('#comments .post-media-zoom-btn');
       await waitFor("document.querySelector('#image-lightbox').open && document.querySelector('#lightbox-img').naturalWidth > 0");
 
-      const initialLb = await evaluate(`({
-        fs: document.querySelector('#image-lightbox').classList.contains('is-fullscreen'),
-        actual: document.querySelector('#image-lightbox').classList.contains('is-actual-size'),
-        fsPressed: document.querySelector('#lightbox-fullscreen-btn').getAttribute('aria-pressed'),
-        actualPressed: document.querySelector('#lightbox-actual-btn').getAttribute('aria-pressed'),
-      })`);
-      assert.deepEqual(initialLb, { fs: false, actual: false, fsPressed: 'false', actualPressed: 'false' });
+      const initialLb = await evaluate(`(() => {
+        const fsBtn = document.querySelector('#lightbox-fullscreen-btn');
+        const actualBtn = document.querySelector('#lightbox-actual-btn');
+        return {
+          fs: document.querySelector('#image-lightbox').classList.contains('is-fullscreen'),
+          actual: document.querySelector('#image-lightbox').classList.contains('is-actual-size'),
+          fsText: fsBtn.textContent,
+          actualText: actualBtn.textContent,
+          fsHasPressed: fsBtn.hasAttribute('aria-pressed'),
+          actualHasPressed: actualBtn.hasAttribute('aria-pressed'),
+          fsHasLabel: fsBtn.hasAttribute('aria-label'),
+          actualHasLabel: actualBtn.hasAttribute('aria-label'),
+        };
+      })()`);
+      assert.deepEqual(initialLb, {
+        fs: false,
+        actual: false,
+        fsText: '全画面',
+        actualText: '等倍',
+        fsHasPressed: false,
+        actualHasPressed: false,
+        fsHasLabel: false,
+        actualHasLabel: false,
+      });
 
       await click('#lightbox-fullscreen-btn');
       const afterFs = await evaluate(`(() => {
         const dlg = document.querySelector('#image-lightbox');
         const stage = document.querySelector('#lightbox-stage');
         const img = document.querySelector('#lightbox-img');
+        const fsBtn = document.querySelector('#lightbox-fullscreen-btn');
         const closeBtn = document.querySelector('#lightbox-close');
         const dlgRect = dlg.getBoundingClientRect();
         const sRect = stage.getBoundingClientRect();
@@ -3533,7 +3601,9 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
         const clientW = document.documentElement.clientWidth;
         return {
           fs: dlg.classList.contains('is-fullscreen'),
-          fsPressed: document.querySelector('#lightbox-fullscreen-btn').getAttribute('aria-pressed'),
+          fsText: fsBtn.textContent,
+          fsHasPressed: fsBtn.hasAttribute('aria-pressed'),
+          fsHasLabel: fsBtn.hasAttribute('aria-label'),
           dlgWidth: dlgRect.width,
           dlgRight: dlgRect.right,
           clientW,
@@ -3549,7 +3619,9 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
         };
       })()`);
       assert.equal(afterFs.fs, true);
-      assert.equal(afterFs.fsPressed, 'true');
+      assert.equal(afterFs.fsText, '通常表示');
+      assert.equal(afterFs.fsHasPressed, false);
+      assert.equal(afterFs.fsHasLabel, false);
       assert.ok(Math.abs(afterFs.dlgWidth - afterFs.clientW) <= 1, `全画面時は clientWidth 一致であること (dlg=${afterFs.dlgWidth}, clientW=${afterFs.clientW})`);
       assert.ok(afterFs.dlgRight <= afterFs.clientW + 0.5, `ルートスクロールバー領域へはみ出さないこと (right=${afterFs.dlgRight}, clientW=${afterFs.clientW})`);
       assert.equal(afterFs.dlgOverflow, 'hidden');
@@ -3559,18 +3631,29 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
       assert.ok(afterFs.wDiff <= 1 && afterFs.hDiff <= 1, `全画面時は画像ボックスがステージ全体に広がること (${afterFs.wDiff}, ${afterFs.hDiff})`);
       assert.ok(afterFs.overflowX <= 1 && afterFs.overflowY <= 1, `全画面 contain 時に不要なスクロールが出ないこと (${afterFs.overflowX}, ${afterFs.overflowY})`);
 
-      // 全画面ONのまま原寸大を併用しても position:static + overflow:auto に切り替わり、解除で全画面 contain へ戻ること
+      // 全画面ONのまま等倍を併用しても position:relative + overflow:auto に切り替わり、解除で全画面 contain へ戻ること
       await click('#lightbox-actual-btn');
       const fsAndActual = await evaluate(`(() => {
         const stage = document.querySelector('#lightbox-stage');
         const img = document.querySelector('#lightbox-img');
+        const actualBtn = document.querySelector('#lightbox-actual-btn');
         return {
           actual: document.querySelector('#image-lightbox').classList.contains('is-actual-size'),
+          actualText: actualBtn.textContent,
+          actualHasPressed: actualBtn.hasAttribute('aria-pressed'),
+          actualHasLabel: actualBtn.hasAttribute('aria-label'),
           imgPos: getComputedStyle(img).position,
           stageOverflow: getComputedStyle(stage).overflow,
         };
       })()`);
-      assert.deepEqual(fsAndActual, { actual: true, imgPos: 'relative', stageOverflow: 'auto' });
+      assert.deepEqual(fsAndActual, {
+        actual: true,
+        actualText: '画面に合わせる',
+        actualHasPressed: false,
+        actualHasLabel: false,
+        imgPos: 'relative',
+        stageOverflow: 'auto',
+      });
 
       await click('#lightbox-actual-btn');
       const backToFsContain = await evaluate(`(() => {
@@ -3580,28 +3663,65 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
         const iRect = img.getBoundingClientRect();
         return {
           actual: document.querySelector('#image-lightbox').classList.contains('is-actual-size'),
+          actualText: document.querySelector('#lightbox-actual-btn').textContent,
           objectFit: getComputedStyle(img).objectFit,
           wDiff: Math.abs(iRect.width - sRect.width),
           hDiff: Math.abs(iRect.height - sRect.height),
         };
       })()`);
       assert.equal(backToFsContain.actual, false);
+      assert.equal(backToFsContain.actualText, '等倍');
       assert.equal(backToFsContain.objectFit, 'contain');
       assert.ok(backToFsContain.wDiff <= 1 && backToFsContain.hDiff <= 1);
 
-      await click('#lightbox-fullscreen-btn');
+      // キーボード（Enter）でも全画面／等倍を切り替えられること
+      const pressEnter = async () => {
+        await send('Input.dispatchKeyEvent', {
+          type: 'keyDown',
+          key: 'Enter',
+          code: 'Enter',
+          windowsVirtualKeyCode: 13,
+          text: '\r',
+          unmodifiedText: '\r',
+        });
+        await send('Input.dispatchKeyEvent', {
+          type: 'keyUp',
+          key: 'Enter',
+          code: 'Enter',
+          windowsVirtualKeyCode: 13,
+          text: '\r',
+          unmodifiedText: '\r',
+        });
+      };
+
+      await evaluate("document.querySelector('#lightbox-fullscreen-btn').focus()");
+      await pressEnter();
       assert.equal(await evaluate("document.querySelector('#image-lightbox').classList.contains('is-fullscreen')"), false);
+      assert.equal(await evaluate("document.querySelector('#lightbox-fullscreen-btn').textContent"), '全画面');
 
-      await click('#lightbox-actual-btn');
-      const afterActual = await evaluate(`({
-        actual: document.querySelector('#image-lightbox').classList.contains('is-actual-size'),
-        actualPressed: document.querySelector('#lightbox-actual-btn').getAttribute('aria-pressed'),
-        imgMaxWidth: getComputedStyle(document.querySelector('#lightbox-img')).maxWidth,
-      })`);
-      assert.deepEqual(afterActual, { actual: true, actualPressed: 'true', imgMaxWidth: 'none' });
+      await evaluate("document.querySelector('#lightbox-actual-btn').focus()");
+      await pressEnter();
+      const afterActual = await evaluate(`(() => {
+        const actualBtn = document.querySelector('#lightbox-actual-btn');
+        return {
+          actual: document.querySelector('#image-lightbox').classList.contains('is-actual-size'),
+          actualText: actualBtn.textContent,
+          actualHasPressed: actualBtn.hasAttribute('aria-pressed'),
+          actualHasLabel: actualBtn.hasAttribute('aria-label'),
+          imgMaxWidth: getComputedStyle(document.querySelector('#lightbox-img')).maxWidth,
+        };
+      })()`);
+      assert.deepEqual(afterActual, {
+        actual: true,
+        actualText: '画面に合わせる',
+        actualHasPressed: false,
+        actualHasLabel: false,
+        imgMaxWidth: 'none',
+      });
 
-      await click('#lightbox-actual-btn');
+      await pressEnter();
       assert.equal(await evaluate("document.querySelector('#image-lightbox').classList.contains('is-actual-size')"), false);
+      assert.equal(await evaluate("document.querySelector('#lightbox-actual-btn').textContent"), '等倍');
 
       await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
       await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
@@ -3646,7 +3766,8 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
         const closeCs = getComputedStyle(closeBtn);
         return {
           fs: dlg.classList.contains('is-fullscreen'),
-          fsPressed: fsBtn.getAttribute('aria-pressed'),
+          fsText: fsBtn.textContent,
+          fsHasPressed: fsBtn.hasAttribute('aria-pressed'),
           width: Math.round(dlg.getBoundingClientRect().width),
           stageTop: Math.round(sRect.top),
           stageHeight: Math.round(sRect.height),
@@ -3666,7 +3787,8 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
         };
       })()`);
       assert.equal(landscapeLb.fs, true);
-      assert.equal(landscapeLb.fsPressed, 'true');
+      assert.equal(landscapeLb.fsText, '通常表示');
+      assert.equal(landscapeLb.fsHasPressed, false);
       assert.ok(landscapeLb.width >= 665, `スマホ横画面は最初から全画面表示になること (実測 ${landscapeLb.width})`);
       assert.ok(landscapeLb.stageTop <= 1 && landscapeLb.stageHeight >= 374, `上下バーを消して縦全面を使うこと (top=${landscapeLb.stageTop}, h=${landscapeLb.stageHeight})`);
       assert.equal(landscapeLb.metaDisplay, 'none');
@@ -3682,7 +3804,7 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
       assert.ok(landscapeLb.wDiff <= 1 && landscapeLb.hDiff <= 1, `スマホ横画面でもステージ全体に contain 表示されること (${landscapeLb.wDiff}, ${landscapeLb.hDiff})`);
       assert.ok(landscapeLb.overflowX <= 1 && landscapeLb.overflowY <= 1);
 
-      // 右下の「通常表示」ボタンで通常ダイアログへ戻り、「原寸大」を押した後に再び全画面へ戻すと 1:1 が自動解除されること
+      // 右下の「通常表示」ボタンで通常ダイアログへ戻り、「等倍」を押した後に再び全画面へ戻すと 1:1 が自動解除されること
       await click('#lightbox-fullscreen-btn');
       const landscapeNormal = await evaluate(`({
         fs: document.querySelector('#image-lightbox').classList.contains('is-fullscreen'),

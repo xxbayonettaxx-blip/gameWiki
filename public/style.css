@@ -46,6 +46,8 @@
   --danger-bg: #fef2f2;
   --danger-ink: #991b1b;
   --danger-line: #ef4444;
+  --danger-hover-bg: #b91c1c;
+  --danger-hover-fg: #ffffff;
   --shadow: 0 14px 48px rgba(24, 32, 53, 0.06);
   --drawer-shadow: 0 -12px 42px rgba(20, 26, 44, 0.18);
   --accent-shadow: 0 4px 14px rgba(32, 36, 50, 0.28);
@@ -83,6 +85,8 @@
   --danger-bg: #3b1c1c;
   --danger-ink: #fecaca;
   --danger-line: #f87171;
+  --danger-hover-bg: #f87171;
+  --danger-hover-fg: #191625;
   --shadow: 0 14px 48px rgba(0, 0, 0, 0.25);
   --drawer-shadow: 0 -14px 48px rgba(0, 0, 0, 0.45);
   --accent-shadow: 0 4px 14px rgba(0, 0, 0, 0.42);
@@ -120,6 +124,8 @@
   --danger-bg: #fdf2f2;
   --danger-ink: #991b1b;
   --danger-line: #dc2626;
+  --danger-hover-bg: #b91c1c;
+  --danger-hover-fg: #ffffff;
   --shadow: 0 14px 48px rgba(48, 47, 44, 0.08);
   --drawer-shadow: 0 -12px 42px rgba(48, 47, 44, 0.18);
   --accent-shadow: 0 4px 14px rgba(48, 47, 44, 0.26);
@@ -157,6 +163,8 @@
   --danger-bg: #fef2f2;
   --danger-ink: #991b1b;
   --danger-line: #b91c1c;
+  --danger-hover-bg: #b91c1c;
+  --danger-hover-fg: #ffffff;
   --shadow: 0 10px 30px rgba(0, 0, 0, 0.07);
   --drawer-shadow: 0 -12px 42px rgba(15, 23, 42, 0.18);
   --accent-shadow: 0 4px 14px rgba(15, 23, 42, 0.24);
@@ -194,6 +202,8 @@
   --danger-bg: #3b1c1c;
   --danger-ink: #fecaca;
   --danger-line: #f87171;
+  --danger-hover-bg: #f87171;
+  --danger-hover-fg: #111827;
   --shadow: 0 14px 48px rgba(0, 0, 0, 0.35);
   --drawer-shadow: 0 -14px 48px rgba(0, 0, 0, 0.5);
   --accent-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
@@ -1498,13 +1508,9 @@ legend {
   cursor: pointer;
 }
 .button-danger:hover {
-  background: var(--danger-line);
-  color: #ffffff;
-  border-color: var(--danger-line);
-}
-:root[data-theme="dark"] .button-danger:hover,
-:root[data-theme="ud-dark"] .button-danger:hover {
-  color: #191625;
+  background: var(--danger-hover-bg);
+  color: var(--danger-hover-fg);
+  border-color: var(--danger-hover-bg);
 }
 .button-small {
   min-height: 36px;
@@ -2478,7 +2484,8 @@ dialog::backdrop {
   flex-shrink: 0;
   margin-left: auto;
 }
-.lightbox-tool-btn[aria-pressed="true"] {
+.image-lightbox.is-fullscreen #lightbox-fullscreen-btn,
+.image-lightbox.is-actual-size #lightbox-actual-btn {
   background: var(--accent-soft);
   border-color: var(--accent);
   color: var(--accent-ink);
@@ -2563,7 +2570,7 @@ dialog::backdrop {
   object-fit: contain;
   object-position: center;
 }
-/* Lightbox 原寸大(1:1)表示：Grid中央揃えによる左・上端クリッピングを防ぐため block + scroll で表示 */
+/* Lightbox 等倍(1:1)表示：Grid中央揃えによる左・上端クリッピングを防ぐため block + scroll で表示 */
 .image-lightbox.is-actual-size .lightbox-stage {
   display: block;
   overflow: auto;
@@ -2580,7 +2587,7 @@ dialog::backdrop {
   object-fit: none;
   margin: 0 auto;
 }
-/* スマホ横画面＋全画面時は上下バーと原寸大ボタンを非表示にして縦 100dvh を全面使用し、右上に赤系×・右下に通常表示のみ配置 */
+/* スマホ横画面＋全画面時は上下バーと等倍ボタンを非表示にして縦 100dvh を全面使用し、右上に赤系×・右下に通常表示のみ配置 */
 @media (orientation: landscape) and (max-height: 540px) {
   .image-lightbox.is-fullscreen .lightbox-surface {
     position: relative;
@@ -2647,13 +2654,9 @@ dialog::backdrop {
     box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
   }
   .image-lightbox.is-fullscreen #lightbox-close:hover {
-    background: var(--danger-line);
-    color: #ffffff;
-    border-color: var(--danger-line);
-  }
-  :root[data-theme="dark"] .image-lightbox.is-fullscreen #lightbox-close:hover,
-  :root[data-theme="ud-dark"] .image-lightbox.is-fullscreen #lightbox-close:hover {
-    color: #191625;
+    background: var(--danger-hover-bg);
+    color: var(--danger-hover-fg);
+    border-color: var(--danger-hover-bg);
   }
 }
 .lightbox-error {
