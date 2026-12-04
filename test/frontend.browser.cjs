@@ -3556,7 +3556,7 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
           stageOverflow: getComputedStyle(stage).overflow,
         };
       })()`);
-      assert.deepEqual(fsAndActual, { actual: true, imgPos: 'static', stageOverflow: 'auto' });
+      assert.deepEqual(fsAndActual, { actual: true, imgPos: 'relative', stageOverflow: 'auto' });
 
       await click('#lightbox-actual-btn');
       const backToFsContain = await evaluate(`(() => {
@@ -3594,7 +3594,7 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
       await waitFor("!document.querySelector('#image-lightbox').open && !document.querySelector('#lightbox-img').hasAttribute('src')");
       assert.ok((await evaluate("document.activeElement?.className || ''")).includes('post-media-zoom-btn'));
 
-      // 3. スマホ横画面では Lightbox を開いた瞬間から自動で全画面 contain 表示になること
+      // 3. スマホ横画面では Lightbox を開いた瞬間から自動で全画面 contain 表示になり、上下バーを消して右下にボタン配置されること
       await send('Emulation.setDeviceMetricsOverride', { width: 667, height: 375, deviceScaleFactor: 2, mobile: true });
       await click('#comments .post-media-zoom-btn');
       await waitFor("document.querySelector('#image-lightbox').open && document.querySelector('#lightbox-img').naturalWidth > 0");
@@ -3602,12 +3602,23 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
         const dlg = document.querySelector('#image-lightbox');
         const stage = document.querySelector('#lightbox-stage');
         const img = document.querySelector('#lightbox-img');
+        const caption = document.querySelector('#lightbox-caption');
+        const meta = document.querySelector('#lightbox-meta');
+        const actions = document.querySelector('.lightbox-actions');
         const sRect = stage.getBoundingClientRect();
         const iRect = img.getBoundingClientRect();
+        const aRect = actions.getBoundingClientRect();
+        const cRect = caption.getBoundingClientRect();
         return {
           fs: dlg.classList.contains('is-fullscreen'),
           fsPressed: document.querySelector('#lightbox-fullscreen-btn').getAttribute('aria-pressed'),
           width: Math.round(dlg.getBoundingClientRect().width),
+          stageTop: Math.round(sRect.top),
+          stageHeight: Math.round(sRect.height),
+          metaDisplay: getComputedStyle(meta).display,
+          captionHeight: Math.round(cRect.height),
+          actionsRight: Math.round(aRect.right),
+          actionsBottom: Math.round(aRect.bottom),
           objectFit: getComputedStyle(img).objectFit,
           wDiff: Math.abs(iRect.width - sRect.width),
           hDiff: Math.abs(iRect.height - sRect.height),
@@ -3618,9 +3629,33 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
       assert.equal(landscapeLb.fs, true);
       assert.equal(landscapeLb.fsPressed, 'true');
       assert.ok(landscapeLb.width >= 665, `スマホ横画面は最初から全画面表示になること (実測 ${landscapeLb.width})`);
+      assert.ok(landscapeLb.stageTop <= 1 && landscapeLb.stageHeight >= 374, `上下バーを消して縦全面を使うこと (top=${landscapeLb.stageTop}, h=${landscapeLb.stageHeight})`);
+      assert.equal(landscapeLb.metaDisplay, 'none');
+      assert.ok(landscapeLb.captionHeight <= 1);
+      assert.ok(landscapeLb.actionsRight >= 645 && landscapeLb.actionsRight <= 667, `操作バーが右端配置されること (right=${landscapeLb.actionsRight})`);
+      assert.ok(landscapeLb.actionsBottom >= 345 && landscapeLb.actionsBottom <= 375, `操作バーが下端配置されること (bottom=${landscapeLb.actionsBottom})`);
       assert.equal(landscapeLb.objectFit, 'contain');
       assert.ok(landscapeLb.wDiff <= 1 && landscapeLb.hDiff <= 1, `スマホ横画面でもステージ全体に contain 表示されること (${landscapeLb.wDiff}, ${landscapeLb.hDiff})`);
       assert.ok(landscapeLb.overflowX <= 1 && landscapeLb.overflowY <= 1);
+
+      // 右下の「通常表示」ボタンで通常ダイアログへ戻り、再押下で再び縦全面の全画面へ戻ること
+      await click('#lightbox-fullscreen-btn');
+      const landscapeNormal = await evaluate(`({
+        fs: document.querySelector('#image-lightbox').classList.contains('is-fullscreen'),
+        metaDisplay: getComputedStyle(document.querySelector('#lightbox-meta')).display,
+      })`);
+      assert.equal(landscapeNormal.fs, false);
+      assert.notEqual(landscapeNormal.metaDisplay, 'none');
+
+      await click('#lightbox-fullscreen-btn');
+      const landscapeBackFs = await evaluate(`({
+        fs: document.querySelector('#image-lightbox').classList.contains('is-fullscreen'),
+        stageHeight: Math.round(document.querySelector('#lightbox-stage').getBoundingClientRect().height),
+        metaDisplay: getComputedStyle(document.querySelector('#lightbox-meta')).display,
+      })`);
+      assert.equal(landscapeBackFs.fs, true);
+      assert.ok(landscapeBackFs.stageHeight >= 374);
+      assert.equal(landscapeBackFs.metaDisplay, 'none');
 
       await click('#lightbox-close');
       await waitFor("!document.querySelector('#image-lightbox').open && !document.querySelector('#image-lightbox').classList.contains('is-fullscreen')");

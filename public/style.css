@@ -2477,6 +2477,7 @@ dialog::backdrop {
   font-weight: 700;
 }
 .lightbox-stage {
+  position: relative;
   display: grid;
   place-items: center;
   min-height: 160px;
@@ -2486,7 +2487,21 @@ dialog::backdrop {
   border-radius: 7px;
   padding: 8px;
 }
+/* ネットワーク取得中のみ背面に控えめな読み込み案内を表示（読込完了で aria-busy 解除と同時に消去） */
+.lightbox-stage[aria-busy="true"]::before {
+  content: "画像を読み込み中...";
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  color: var(--muted);
+  pointer-events: none;
+  z-index: 0;
+}
 .lightbox-img {
+  position: relative;
+  z-index: 1;
   display: block;
   max-width: 100%;
   max-height: calc(100dvh - 160px);
@@ -2526,6 +2541,7 @@ dialog::backdrop {
 }
 .image-lightbox.is-fullscreen .lightbox-img {
   position: absolute;
+  z-index: 1;
   inset: 0;
   width: 100%;
   height: 100%;
@@ -2541,7 +2557,8 @@ dialog::backdrop {
   -webkit-overflow-scrolling: touch;
 }
 .image-lightbox.is-actual-size .lightbox-img {
-  position: static;
+  position: relative;
+  z-index: 1;
   inset: auto;
   max-width: none;
   max-height: none;
@@ -2550,19 +2567,57 @@ dialog::backdrop {
   object-fit: none;
   margin: 0 auto;
 }
+/* スマホ横画面＋全画面時は上下バーを非表示にして縦 100dvh を全面使用し、操作ボタンを右下へフロート配置 */
 @media (orientation: landscape) and (max-height: 540px) {
   .image-lightbox.is-fullscreen .lightbox-surface {
-    padding: 6px 8px;
-    gap: 4px;
+    position: relative;
+    padding: 0;
+    gap: 0;
   }
   .image-lightbox.is-fullscreen .lightbox-header {
-    gap: 6px 8px;
+    position: static;
+    display: block;
+    height: 0;
+    min-height: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    overflow: visible;
   }
   .image-lightbox.is-fullscreen .lightbox-caption {
-    font-size: 12px;
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
   .image-lightbox.is-fullscreen .lightbox-meta {
-    font-size: 10.5px;
+    display: none;
+  }
+  .image-lightbox.is-fullscreen .lightbox-actions {
+    position: absolute;
+    right: max(10px, env(safe-area-inset-right));
+    bottom: max(10px, env(safe-area-inset-bottom));
+    z-index: 5;
+    padding: 4px 6px;
+    gap: 6px;
+    border-radius: 10px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.32);
+  }
+  .image-lightbox.is-fullscreen .lightbox-tool-btn {
+    min-height: 32px;
+    padding: 0 10px;
+    font-size: 11px;
+  }
+  .image-lightbox.is-fullscreen #lightbox-close {
+    min-width: 32px;
+    min-height: 32px;
+    font-size: 19px;
   }
 }
 .lightbox-error {
