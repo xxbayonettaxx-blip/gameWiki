@@ -2549,11 +2549,6 @@ dialog::backdrop {
   background: var(--surface);
   color: var(--ink);
 }
-.lightbox-surface:fullscreen {
-  width: 100%;
-  height: 100%;
-  max-height: none;
-}
 .lightbox-header {
   display: flex;
   flex-wrap: wrap;
@@ -2615,7 +2610,7 @@ dialog::backdrop {
   height: auto;
   object-fit: contain;
 }
-/* Lightbox 全画面表示（アスペクト比を保ったまま表示領域いっぱいへ contain で拡大・縮小） */
+/* Lightbox 全画面表示（F-017: OS全画面は使わず CSS 100dvh 固定の疑似全画面に統一） */
 .image-lightbox.is-fullscreen {
   position: fixed;
   inset: 0;
@@ -2623,7 +2618,9 @@ dialog::backdrop {
   width: 100%;
   max-width: 100%;
   height: 100%;
+  height: 100dvh;
   max-height: 100%;
+  max-height: 100dvh;
   margin: 0;
   border: 0;
   border-radius: 0;

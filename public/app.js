@@ -54,7 +54,6 @@
     lightboxAsset: null,
     lightboxFullscreen: false,
     lightboxActualSize: false,
-    lightboxNativeFs: false,
     composerOpen: false,
     composerTriggerEl: null,
     composerTriggerSelector: null,
@@ -230,9 +229,8 @@
   // 3. 上からスライド展開する「表示設定シート」＆ モーダル/非モーダル境界制御（R5）
   // -------------------------------------------------------------------
   const DESKTOP_MEDIA = window.matchMedia('(min-width: 760px)');
-  // スマホ横画面では最初から Lightbox を全画面化して閲覧領域を確保する
+  // スマホ横画面では最初から Lightbox を CSS 疑似全画面化して閲覧領域を確保する
   const LANDSCAPE_MOBILE_MEDIA = window.matchMedia('(orientation: landscape) and (max-height: 540px)');
-  const COARSE_POINTER_MEDIA = window.matchMedia('(pointer: coarse)');
   const BACKGROUND_SELECTORS = ['.skip-link', 'header.masthead', '.site-shell', '.fab-stack'];
 
   function syncOverlayAccessibility() {
@@ -1346,36 +1344,6 @@
     lbImg.src = mediaUrl(att.assetId, variantName);
   }
 
-  // スマホ（横画面オープン時・モバイル全画面押下時）は Fullscreen API でアドレスバーも隠す
-  // ※ <dialog> 要素自体は Fullscreen API 仕様上対象外のため内側 .lightbox-surface を指定する
-  function requestLightboxNativeFullscreen() {
-    const surface = $('#image-lightbox .lightbox-surface');
-    if (!surface || typeof surface.requestFullscreen !== 'function') return;
-    if (document.fullscreenElement === surface) return;
-    try {
-      const p = surface.requestFullscreen({ navigationUI: 'hide' });
-      if (p && typeof p.catch === 'function') {
-        p.catch(() => {
-          // iOS Safari やヘッドレス環境など非対応・拒否時は CSS 全画面表示のまま継続
-        });
-      }
-    } catch {
-      // 同期例外時も CSS 全画面表示のまま継続
-    }
-  }
-
-  function exitLightboxNativeFullscreen() {
-    const surface = $('#image-lightbox .lightbox-surface');
-    if (document.fullscreenElement && (!surface || document.fullscreenElement === surface)) {
-      try {
-        const p = document.exitFullscreen?.();
-        if (p && typeof p.catch === 'function') p.catch(() => {});
-      } catch {
-        // 既に解除済みの場合は無視
-      }
-    }
-  }
-
   // Lightbox の全画面・等倍(1:1)表示状態を DOM クラスとボタン文言へ反映する（Label in Name 準拠で表示文字＝名前を統一）
   function syncLightboxView() {
     const dialog = $('#image-lightbox');
@@ -1417,14 +1385,10 @@
     );
     loadLightboxImage(att);
     dialog.showModal();
-    if (state.lightboxFullscreen && (LANDSCAPE_MOBILE_MEDIA.matches || COARSE_POINTER_MEDIA.matches)) {
-      requestLightboxNativeFullscreen();
-    }
     $('#lightbox-close')?.focus({ preventScroll: true });
   }
 
   function closeLightbox() {
-    exitLightboxNativeFullscreen();
     const dialog = $('#image-lightbox');
     if (dialog?.open) {
       dialog.close();
@@ -2922,11 +2886,6 @@
         state.lightboxActualSize = false;
       }
       syncLightboxView();
-      if (state.lightboxFullscreen && (LANDSCAPE_MOBILE_MEDIA.matches || COARSE_POINTER_MEDIA.matches)) {
-        requestLightboxNativeFullscreen();
-      } else if (!state.lightboxFullscreen) {
-        exitLightboxNativeFullscreen();
-      }
     });
     $('#lightbox-actual-btn')?.addEventListener('click', () => {
       state.lightboxActualSize = !state.lightboxActualSize;
@@ -2943,20 +2902,6 @@
         syncLightboxView();
       }
     });
-    // Android の戻るジェスチャー等で OS 全画面だけが解除された場合も画面状態を同期する
-    document.addEventListener('fullscreenchange', () => {
-      const surface = $('#image-lightbox .lightbox-surface');
-      const isSurfaceFs = Boolean(surface && document.fullscreenElement === surface);
-      if (isSurfaceFs) {
-        state.lightboxNativeFs = true;
-      } else if (state.lightboxNativeFs) {
-        state.lightboxNativeFs = false;
-        if (lightboxDialog?.open && state.lightboxFullscreen) {
-          state.lightboxFullscreen = false;
-          syncLightboxView();
-        }
-      }
-    });
     $('#lightbox-close')?.addEventListener('click', closeLightbox);
     lightboxDialog?.addEventListener('click', (e) => {
       if (e.target === lightboxDialog) {
@@ -2964,8 +2909,6 @@
       }
     });
     lightboxDialog?.addEventListener('close', () => {
-      exitLightboxNativeFullscreen();
-      state.lightboxNativeFs = false;
       lightboxStage?.removeAttribute('aria-busy');
       if (lightboxImg) {
         lightboxImg.removeAttribute('src');
