@@ -1172,7 +1172,7 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
     await waitFor("!document.querySelector('#auth-sheet').classList.contains('is-open')");
   });
 
-  await t.test('レビュー回帰(R1): 古いbootstrap応答が登録・ログアウト後の認証表示を上書きしないこと・版表示v1.3.0確認', async () => {
+  await t.test('レビュー回帰(R1): 古いbootstrap応答が登録・ログアウト後の認証表示を上書きしないこと・版表示v1.3.1確認', async () => {
     const setField = async (selector, value) => {
       await evaluate(
         `document.querySelector(${JSON.stringify(selector)}).value = ${JSON.stringify(value)};` +
@@ -1238,15 +1238,15 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
     assert.equal(await evaluate("document.querySelector('#auth-open-label').textContent"), 'ログイン');
     assert.equal(await evaluate("fetch('api/auth/me').then((r) => r.json()).then((d) => d.user)"), null);
 
-    // 3. 版表示が v1.3.0 に統一され旧版文字列が残っていないこと
+    // 3. 版表示が v1.3.1 に統一され旧版文字列が残っていないこと
     const versionText = await evaluate(`({
       sidebar: document.querySelector('.sidebar-bottom')?.textContent || '',
       footer: document.querySelector('.page-footer')?.textContent || '',
       badge: document.querySelector('.footer-version')?.textContent || '',
     })`);
-    assert.ok(versionText.sidebar.includes('v1.3.0') && !versionText.sidebar.includes('v1.2.0') && !versionText.sidebar.includes('v1.1.0') && !versionText.sidebar.includes('v1.0.1') && !versionText.sidebar.includes('v0.5'), JSON.stringify(versionText));
-    assert.ok(versionText.footer.includes('v1.3.0') && !versionText.footer.includes('v1.2.0') && !versionText.footer.includes('v1.1.0') && !versionText.footer.includes('v1.0.1') && !versionText.footer.includes('v0.5'), JSON.stringify(versionText));
-    assert.ok(versionText.badge.includes('v1.3.0') && !versionText.badge.includes('v1.2.0') && !versionText.badge.includes('v1.1.0') && !versionText.badge.includes('v1.0.1') && !versionText.badge.includes('v0.5'), JSON.stringify(versionText));
+    assert.ok(versionText.sidebar.includes('v1.3.1') && !versionText.sidebar.includes('v1.3.0') && !versionText.sidebar.includes('v1.2.0') && !versionText.sidebar.includes('v1.1.0') && !versionText.sidebar.includes('v1.0.1') && !versionText.sidebar.includes('v0.5'), JSON.stringify(versionText));
+    assert.ok(versionText.footer.includes('v1.3.1') && !versionText.footer.includes('v1.3.0') && !versionText.footer.includes('v1.2.0') && !versionText.footer.includes('v1.1.0') && !versionText.footer.includes('v1.0.1') && !versionText.footer.includes('v0.5'), JSON.stringify(versionText));
+    assert.ok(versionText.badge.includes('v1.3.1') && !versionText.badge.includes('v1.3.0') && !versionText.badge.includes('v1.2.0') && !versionText.badge.includes('v1.1.0') && !versionText.badge.includes('v1.0.1') && !versionText.badge.includes('v0.5'), JSON.stringify(versionText));
   });
 
   await t.test('実機回帰(ID14): 別タブログアウトでCookie消失後の送信が暗黙匿名化されず下書き保持→再ログイン継続できること', async () => {
@@ -3417,7 +3417,7 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
       await new Promise((resolve) => ksServer.close(resolve));
     }
 
-    // 9. 管理画面の「画像1枚添付」表示・v1.3.0 表記・privacy.html v1.1（320px/1280px はみ出しゼロ）
+    // 9. 管理画面の「画像1枚添付」表示・v1.3.1 表記・privacy.html v1.1（320px/1280px はみ出しゼロ）
     await send('Page.navigate', { url: url + 'privacy.html' });
     await waitFor("document.querySelector('.footer-version')?.textContent === 'PRIVACY POLICY v1.1'");
     assert.ok((await evaluate("document.querySelector('.privacy-meta')?.textContent || ''")).includes('2026-12-05'));
@@ -3440,7 +3440,8 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
     `);
     await send('Page.navigate', { url: url + 'admin.html' });
     await waitFor("!document.querySelector('#admin-workspace')?.hidden");
-    assert.ok((await evaluate("document.querySelector('.demo-note')?.textContent || ''")).includes('v1.3.0'));
+    assert.ok((await evaluate("document.querySelector('.demo-note')?.textContent || ''")).includes('v1.3.1'));
+    assert.ok((await evaluate("document.querySelector('.admin-gate-card')?.textContent || ''")).includes('v1.3.1'));
     await click('button[data-page="posts"]');
     await waitFor("document.querySelector('#mod-posts-list')?.textContent.includes('画像1枚添付')");
     assert.equal(await evaluate("(window.__cspViolations || []).length"), 0);
