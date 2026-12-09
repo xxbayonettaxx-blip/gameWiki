@@ -1347,6 +1347,8 @@
   // Lightbox の全画面・等倍(1:1)表示状態を DOM クラスとボタン文言へ反映する（Label in Name 準拠で表示文字＝名前を統一）
   function syncLightboxView() {
     const dialog = $('#image-lightbox');
+    const actualBtn = $('#lightbox-actual-btn');
+    const wasActualFocused = Boolean(actualBtn && document.activeElement === actualBtn);
     if (dialog) {
       dialog.classList.toggle('is-fullscreen', state.lightboxFullscreen);
       dialog.classList.toggle('is-actual-size', state.lightboxActualSize);
@@ -1355,9 +1357,17 @@
     if (fsBtn) {
       fsBtn.textContent = state.lightboxFullscreen ? '通常表示' : '全画面';
     }
-    const actualBtn = $('#lightbox-actual-btn');
     if (actualBtn) {
       actualBtn.textContent = state.lightboxActualSize ? '画面に合わせる' : '等倍';
+    }
+    // 横向き全画面では等倍ボタンが CSS で非表示になるため、回転等でフォーカスを失わないよう閉じるボタンへ逃がす
+    if (
+      dialog?.open &&
+      state.lightboxFullscreen &&
+      LANDSCAPE_MOBILE_MEDIA.matches &&
+      (wasActualFocused || !dialog.contains(document.activeElement))
+    ) {
+      $('#lightbox-close')?.focus({ preventScroll: true });
     }
   }
 

@@ -3972,6 +3972,21 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
         await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
         await waitFor("!document.querySelector('#image-lightbox').open && !document.querySelector('#image-lightbox').classList.contains('is-fullscreen')");
         assert.ok((await evaluate("document.activeElement?.className || ''")).includes('post-media-zoom-btn'));
+
+        // P2回帰: 縦向きで開いて「等倍」にフォーカスした状態で横向きへ回転してもフォーカスが迷子(BODY)にならず #lightbox-close へ移り、閉鎖後は元画像ボタンへ戻ること
+        await send('Emulation.setDeviceMetricsOverride', { width: 375, height: 667, deviceScaleFactor: 2, mobile: true });
+        await click('#comments .post-media-zoom-btn');
+        await waitFor("document.querySelector('#image-lightbox').open && !document.querySelector('#image-lightbox').classList.contains('is-fullscreen')");
+        await evaluate("document.querySelector('#lightbox-actual-btn').focus()");
+        assert.equal(await evaluate("document.activeElement?.id"), 'lightbox-actual-btn');
+        await send('Emulation.setDeviceMetricsOverride', { width: 667, height: 375, deviceScaleFactor: 2, mobile: true });
+        await waitFor("document.querySelector('#image-lightbox').classList.contains('is-fullscreen')");
+        assert.equal(await evaluate("document.activeElement?.id"), 'lightbox-close');
+        await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+        await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+        await waitFor("!document.querySelector('#image-lightbox').open");
+        assert.ok((await evaluate("document.activeElement?.className || ''")).includes('post-media-zoom-btn'));
+
         assert.equal(await evaluate("(window.__cspViolations || []).length"), 0);
       } finally {
         await evaluate(`if (window.__fsSpyOrig) { Element.prototype.requestFullscreen = window.__fsSpyOrig; delete window.__fsSpyOrig; }`);
@@ -4052,22 +4067,31 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
       assert.equal(await evaluate("document.querySelector('#nav-threads').getAttribute('aria-current')"), 'location');
       assert.equal(await evaluate("document.querySelector('#nav-categories').hasAttribute('aria-current')"), false);
 
-      // scrollY > 320 で #fab-top が #fab-write のすぐ上に 44×44px 以上で表示されること
+      // scrollY > 320 で #fab-top が #fab-write のすぐ上に 44×44px 以上で表示され、視覚ラベルと読み上げ名が一致すること (WCAG 2.5.3 Label in Name)
       await evaluate("window.scrollTo(0, 520)");
       await waitFor("document.querySelector('#fab-top')?.hidden === false");
       const fabBox = await evaluate(`(() => {
-        const topRect = document.querySelector('#fab-top').getBoundingClientRect();
+        const topBtn = document.querySelector('#fab-top');
+        const topRect = topBtn.getBoundingClientRect();
         const writeRect = document.querySelector('#fab-write').getBoundingClientRect();
+        const visibleText = (topBtn.textContent || '').trim();
+        const ariaLabel = (topBtn.getAttribute('aria-label') || '').trim();
         return {
           w: topRect.width,
           h: topRect.height,
           aboveWrite: topRect.bottom <= writeRect.top + 1,
           rightAligned: Math.abs(topRect.right - writeRect.right) <= 2,
+          visibleText,
+          accName: ariaLabel || visibleText,
         };
       })()`);
       assert.ok(fabBox.w >= 44 && fabBox.h >= 44, JSON.stringify(fabBox));
       assert.equal(fabBox.aboveWrite, true, JSON.stringify(fabBox));
       assert.equal(fabBox.rightAligned, true, JSON.stringify(fabBox));
+      assert.ok(
+        fabBox.visibleText && fabBox.accName.includes(fabBox.visibleText),
+        `Label in Name 不一致: visible=${fabBox.visibleText}, accName=${fabBox.accName}`
+      );
 
       // 表示設定シート展開中は .fab-stack も inert になること
       await click('#settings-open');
