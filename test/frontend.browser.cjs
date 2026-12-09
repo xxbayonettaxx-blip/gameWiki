@@ -2661,10 +2661,139 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
         "document.querySelector('#nav-btn-members')?.getAttribute('aria-selected') === 'true' && Boolean(document.querySelector('#save-perms-guest-btn')) && document.querySelector('#users-table-body')?.textContent.includes('v12_e2e_member')"
       );
 
-      // 320px 狭幅でも会員タブが横はみ出ししないこと
+      // 320px 狭幅でも会員タブ（ユーザー一覧・ロール別権限の両サブタブ）が横はみ出ししないこと
       await send('Emulation.setDeviceMetricsOverride', { width: 320, height: 800, deviceScaleFactor: 1, mobile: true });
       const membersNarrow = await evaluate('({ clientW: document.documentElement.clientWidth, scrollW: document.documentElement.scrollWidth })');
       assert.ok(membersNarrow.scrollW <= membersNarrow.clientW, JSON.stringify(membersNarrow));
+
+      // v1.3.1 サブタブ構造・非色インジケータ・全5テーマコントラスト・キーボード移動（Arrow/Home/End）・未保存編集保持を検証
+      const subtabMeta = await evaluate(`(() => {
+        const list = document.querySelector('.members-subtabs');
+        const tabUsers = document.querySelector('#members-tab-users');
+        const tabPerms = document.querySelector('#members-tab-permissions');
+        const panelUsers = document.querySelector('#members-panel-users');
+        const panelPerms = document.querySelector('#permissions-panel');
+        return {
+          listRole: list?.getAttribute('role'),
+          uRole: tabUsers?.getAttribute('role'),
+          pRole: tabPerms?.getAttribute('role'),
+          uSelected: tabUsers?.getAttribute('aria-selected'),
+          pSelected: tabPerms?.getAttribute('aria-selected'),
+          uControls: tabUsers?.getAttribute('aria-controls'),
+          pControls: tabPerms?.getAttribute('aria-controls'),
+          uPanelRole: panelUsers?.getAttribute('role'),
+          pPanelRole: panelPerms?.getAttribute('role'),
+          uHidden: panelUsers?.hidden,
+          pHidden: panelPerms?.hidden,
+          selectedBorderBottom: getComputedStyle(tabUsers).borderBottomWidth,
+        };
+      })()`);
+      assert.deepEqual(subtabMeta, {
+        listRole: 'tablist',
+        uRole: 'tab',
+        pRole: 'tab',
+        uSelected: 'true',
+        pSelected: 'false',
+        uControls: 'members-panel-users',
+        pControls: 'permissions-panel',
+        uPanelRole: 'tabpanel',
+        pPanelRole: 'tabpanel',
+        uHidden: false,
+        pHidden: true,
+        selectedBorderBottom: '3px',
+      });
+
+      const subtabContrast = await evaluate(`(() => {
+        const parseRgb = (s) => {
+          const m = String(s).match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/i);
+          return m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])] : [0, 0, 0, 1];
+        };
+        const relLum = ([r, g, b]) => {
+          const f = (v) => { const x = v / 255; return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); };
+          return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+        };
+        const ratio = (c1, c2) => {
+          const l1 = relLum(c1);
+          const l2 = relLum(c2);
+          return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        };
+        const effectiveBg = (el) => {
+          let cur = el;
+          while (cur) {
+            const c = parseRgb(getComputedStyle(cur).backgroundColor);
+            if (c[3] > 0.1) return c;
+            cur = cur.parentElement;
+          }
+          return parseRgb(getComputedStyle(document.body).backgroundColor);
+        };
+        const out = {};
+        for (const theme of ['light', 'dark', 'paper', 'ud-light', 'ud-dark']) {
+          document.documentElement.dataset.theme = theme;
+          const activeBtn = document.querySelector('#members-tab-users');
+          const inactiveBtn = document.querySelector('#members-tab-permissions');
+          const activeCs = getComputedStyle(activeBtn);
+          const inactiveCs = getComputedStyle(inactiveBtn);
+          out[theme] = {
+            activeRatio: ratio(parseRgb(activeCs.color), effectiveBg(activeBtn)),
+            inactiveRatio: ratio(parseRgb(inactiveCs.color), effectiveBg(inactiveBtn)),
+            borderBottomColor: activeCs.borderBottomColor,
+          };
+        }
+        document.documentElement.dataset.theme = 'light';
+        return out;
+      })()`);
+      for (const [theme, m] of Object.entries(subtabContrast)) {
+        assert.ok(m.activeRatio >= 4.5, `${theme} active subtab contrast=${m.activeRatio}`);
+        assert.ok(m.inactiveRatio >= 4.5, `${theme} inactive subtab contrast=${m.inactiveRatio}`);
+      }
+
+      const dispatchSubtabKey = async (key, code, keyCode) => {
+        await send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode: keyCode });
+        await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: keyCode });
+      };
+      await evaluate("document.querySelector('#members-tab-users').focus()");
+      await dispatchSubtabKey('ArrowRight', 'ArrowRight', 39);
+      assert.equal(await evaluate("document.activeElement?.id"), 'members-tab-permissions');
+      assert.equal(await evaluate("document.querySelector('#permissions-panel').hidden"), false);
+      assert.equal(await evaluate("document.querySelector('#members-panel-users').hidden"), true);
+
+      // ロール別権限サブタブでも 320px で横はみ出ししないこと
+      const permsNarrow = await evaluate('({ clientW: document.documentElement.clientWidth, scrollW: document.documentElement.scrollWidth })');
+      assert.ok(permsNarrow.scrollW <= permsNarrow.clientW, JSON.stringify(permsNarrow));
+
+      await dispatchSubtabKey('ArrowLeft', 'ArrowLeft', 37);
+      assert.equal(await evaluate("document.activeElement?.id"), 'members-tab-users');
+      assert.equal(await evaluate("document.querySelector('#members-panel-users').hidden"), false);
+
+      await dispatchSubtabKey('End', 'End', 35);
+      assert.equal(await evaluate("document.activeElement?.id"), 'members-tab-permissions');
+      assert.equal(await evaluate("document.querySelector('#permissions-panel').hidden"), false);
+
+      await dispatchSubtabKey('Home', 'Home', 36);
+      assert.equal(await evaluate("document.activeElement?.id"), 'members-tab-users');
+      assert.equal(await evaluate("document.querySelector('#members-panel-users').hidden"), false);
+
+      // 未保存編集保持：権限チェックを編集 → 登録ユーザーへ切替 → 権限に戻ると未保存の編集とバッジが残ること
+      await click('#members-tab-permissions');
+      await waitFor("!document.querySelector('#permissions-panel').hidden");
+      const origUserCreate = await evaluate("document.querySelector('input[data-perm-role=\"user\"][data-perm-key=\"create_post\"]').checked");
+      await click('input[data-perm-role="user"][data-perm-key="create_post"]');
+      await waitFor("document.querySelector('#perm-card-status-user')?.textContent === '未保存の変更あり'");
+      await click('#members-tab-users');
+      await waitFor("!document.querySelector('#members-panel-users').hidden && document.querySelector('#permissions-panel').hidden");
+      await click('#members-tab-permissions');
+      await waitFor("!document.querySelector('#permissions-panel').hidden");
+      assert.equal(
+        await evaluate("document.querySelector('input[data-perm-role=\"user\"][data-perm-key=\"create_post\"]').checked"),
+        !origUserCreate
+      );
+      assert.equal(await evaluate("document.querySelector('#perm-card-status-user').textContent"), '未保存の変更あり');
+      // 元のチェック状態へ戻してから登録ユーザータブで後続テストを進める
+      await click('input[data-perm-role="user"][data-perm-key="create_post"]');
+      await waitFor("document.querySelector('#perm-card-status-user')?.textContent === '編集可'");
+      await click('#members-tab-users');
+      await waitFor("!document.querySelector('#members-panel-users').hidden");
+
       await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
 
       // 最後の管理者降格 → 409 ダイアログ内エラー表示
@@ -2710,6 +2839,8 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
       );
 
       // guest の create_post を OFF 保存 → ページリロード後も保持されること
+      await click('#members-tab-permissions');
+      await waitFor("!document.querySelector('#permissions-panel').hidden");
       await evaluate(`(() => {
         const cb = document.querySelector('input[data-perm-role="guest"][data-perm-key="create_post"]');
         cb.checked = false;
@@ -2720,7 +2851,9 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
       await send('Page.navigate', { url: url + 'admin.html' });
       await waitFor("!document.querySelector('#admin-workspace')?.hidden");
       await click('#nav-btn-members');
-      await waitFor("Boolean(document.querySelector('input[data-perm-role=\"guest\"][data-perm-key=\"create_post\"]'))");
+      await waitFor("Boolean(document.querySelector('#members-tab-permissions'))");
+      await click('#members-tab-permissions');
+      await waitFor("!document.querySelector('#permissions-panel').hidden && Boolean(document.querySelector('input[data-perm-role=\"guest\"][data-perm-key=\"create_post\"]'))");
       assert.equal(
         await evaluate("document.querySelector('input[data-perm-role=\"guest\"][data-perm-key=\"create_post\"]').checked"),
         false

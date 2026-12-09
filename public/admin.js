@@ -43,6 +43,12 @@
     ['audit', 'log', '監査ログ'],
   ];
 
+  // 会員タブ内のサブタブ定義（登録ユーザー一覧 / ロール別権限設定）
+  const MEMBERS_SUBTABS = [
+    ['users', '登録ユーザー', 'members-panel-users'],
+    ['permissions', 'ロール別権限', 'permissions-panel'],
+  ];
+
   const AUDIT_ACTION_META = {
     category_create: { label: 'カテゴリを追加', icon: 'plus', theme: 'mint' },
     category_update: { label: 'カテゴリを更新', icon: 'edit', theme: 'violet' },
@@ -96,6 +102,7 @@
     users: [],
     usersTotal: 0,
     usersOffset: 0,
+    membersSubtab: 'users',
     permissions: null,
     missingPermissions: [],
     permissionDrafts: { user: null, guest: null },
@@ -1051,11 +1058,53 @@
     }
   }
 
+  function selectMembersSubtab(nextKey, { focusTab = false } = {}) {
+    const validKey = MEMBERS_SUBTABS.some(([key]) => key === nextKey) ? nextKey : 'users';
+    state.membersSubtab = validKey;
+
+    // パネル自体はDOMに残したまま hidden 属性だけ切り替え、未保存編集（permissionDrafts）を失わないようにする
+    for (const [key, , panelId] of MEMBERS_SUBTABS) {
+      const selected = key === validKey;
+      const tabBtn = $(`#members-tab-${key}`);
+      if (tabBtn) {
+        tabBtn.setAttribute('aria-selected', String(selected));
+        tabBtn.tabIndex = selected ? 0 : -1;
+        if (focusTab && selected) {
+          tabBtn.focus();
+        }
+      }
+      const panelEl = $(`#${panelId}`);
+      if (panelEl) {
+        panelEl.hidden = !selected;
+      }
+    }
+  }
+
   function buildMembersPage() {
     const wrap = el('div', 'members-stack');
 
+    // 会員セクション上部サブタブバー（WAI-ARIA Tabs: role="tablist" / "tab" / "tabpanel"）
+    const subtabBar = el('div', 'members-subtabs');
+    subtabBar.setAttribute('role', 'tablist');
+    subtabBar.setAttribute('aria-label', '会員管理の切り替え');
+    for (const [key, label, panelId] of MEMBERS_SUBTABS) {
+      const selected = state.membersSubtab === key;
+      const tabBtn = el('button', 'members-subtab', label);
+      tabBtn.type = 'button';
+      tabBtn.id = `members-tab-${key}`;
+      tabBtn.dataset.membersTab = key;
+      tabBtn.setAttribute('role', 'tab');
+      tabBtn.setAttribute('aria-selected', String(selected));
+      tabBtn.setAttribute('aria-controls', panelId);
+      tabBtn.tabIndex = selected ? 0 : -1;
+      subtabBar.append(tabBtn);
+    }
+
     const panel = el('section', 'panel');
-    panel.setAttribute('aria-labelledby', 'users-list-heading');
+    panel.id = 'members-panel-users';
+    panel.setAttribute('role', 'tabpanel');
+    panel.setAttribute('aria-labelledby', 'members-tab-users');
+    panel.hidden = state.membersSubtab !== 'users';
 
     const head = el('div', 'panel-head');
     const left = el('div', 'panel-head-main');
@@ -1095,7 +1144,9 @@
 
     const permsPanel = el('section', 'panel');
     permsPanel.id = 'permissions-panel';
-    permsPanel.setAttribute('aria-labelledby', 'permissions-heading');
+    permsPanel.setAttribute('role', 'tabpanel');
+    permsPanel.setAttribute('aria-labelledby', 'members-tab-permissions');
+    permsPanel.hidden = state.membersSubtab !== 'permissions';
 
     const permHead = el('div', 'panel-head');
     const permLeft = el('div', 'panel-head-main');
@@ -1121,7 +1172,7 @@
 
     permsPanel.append(permHead, adminNote, missingWarn, grid);
 
-    wrap.append(panel, permsPanel);
+    wrap.append(subtabBar, panel, permsPanel);
     return wrap;
   }
 
@@ -2249,6 +2300,29 @@
       }
     });
 
+    // 会員セクションのサブタブに対する矢印キー・Home・End キーボード切替
+    $('#page')?.addEventListener('keydown', (ev) => {
+      const tabBtn = ev.target.closest('.members-subtab[data-members-tab]');
+      if (!tabBtn) return;
+      const idx = MEMBERS_SUBTABS.findIndex(([key]) => key === tabBtn.dataset.membersTab);
+      if (idx < 0) return;
+
+      let nextIdx = -1;
+      if (ev.key === 'ArrowRight') {
+        nextIdx = (idx + 1) % MEMBERS_SUBTABS.length;
+      } else if (ev.key === 'ArrowLeft') {
+        nextIdx = (idx - 1 + MEMBERS_SUBTABS.length) % MEMBERS_SUBTABS.length;
+      } else if (ev.key === 'Home') {
+        nextIdx = 0;
+      } else if (ev.key === 'End') {
+        nextIdx = MEMBERS_SUBTABS.length - 1;
+      }
+      if (nextIdx >= 0) {
+        ev.preventDefault();
+        selectMembersSubtab(MEMBERS_SUBTABS[nextIdx][0], { focusTab: true });
+      }
+    });
+
     document.addEventListener('input', (ev) => {
       if (ev.target.id === 'structure-search') {
         state.query = ev.target.value;
@@ -2289,8 +2363,13 @@
     });
 
     document.addEventListener('click', async (ev) => {
-      const control = ev.target.closest('[data-action],[data-page]');
+      const control = ev.target.closest('[data-action],[data-page],[data-members-tab]');
       if (!control) return;
+
+      if (control.dataset.membersTab) {
+        selectMembersSubtab(control.dataset.membersTab);
+        return;
+      }
 
       if (control.dataset.page) {
         await switchPage(control.dataset.page, { focusMain: true });

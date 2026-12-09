@@ -1107,6 +1107,38 @@ textarea {
   display: grid;
   gap: 17px;
 }
+
+/* 会員セクション上部サブタブバー（色に加えて枠線＋3px下線で選択状態を明示） */
+.members-subtabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  border-bottom: 2px solid var(--border);
+  padding: 0 4px;
+}
+.members-subtab {
+  min-height: 44px;
+  padding: 8px 14px;
+  border: 1px solid transparent;
+  border-bottom: 3px solid transparent;
+  margin-bottom: -2px;
+  border-radius: 9px 9px 0 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.members-subtab:hover {
+  color: var(--ink);
+  background: var(--subtle);
+}
+.members-subtab[aria-selected="true"] {
+  color: var(--violet);
+  background: var(--panel);
+  border-color: var(--border);
+  border-bottom: 3px solid var(--accent);
+}
 .user-row-actions {
   display: inline-flex;
   align-items: center;
