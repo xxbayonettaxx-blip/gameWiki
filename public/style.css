@@ -222,6 +222,15 @@
   --body-size: 18px;
 }
 
+:root {
+  --masthead-h: 97px;
+}
+
+#category-title:focus:not(:focus-visible),
+#thread-select-heading:focus:not(:focus-visible) {
+  outline: none;
+}
+
 /* ---------------------------------------------------------------------
  * 2. 共通初期化・アクセシビリティ補助
  * --------------------------------------------------------------------- */
@@ -351,7 +360,8 @@ svg.icon {
   position: sticky;
   top: 0;
   z-index: 60;
-  height: 64px;
+  min-height: var(--masthead-h);
+  height: auto;
   background: var(--header);
   color: #f5f5fc;
   border-top: 3px solid var(--header-accent);
@@ -359,7 +369,7 @@ svg.icon {
 
 .masthead-inner {
   max-width: 1440px;
-  height: 100%;
+  min-height: 55px;
   margin: 0 auto;
   padding: 0 10px;
   display: flex;
@@ -414,10 +424,6 @@ svg.icon {
   color: var(--header-muted);
   letter-spacing: 1.6px;
   margin-top: 3px;
-}
-
-.header-nav {
-  display: none;
 }
 
 .header-actions {
@@ -478,6 +484,56 @@ svg.icon {
   background: #ffffff;
   color: #161824;
   border-color: var(--header-accent);
+}
+
+/* 全画面幅共通のコンパクト・ナビゲーションバー（320px折返し可・現在地を下線＋枠線で明示） */
+.board-subnav {
+  border-top: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(0, 0, 0, 0.14);
+}
+.board-subnav-inner {
+  max-width: 1440px;
+  min-height: 38px;
+  margin: 0 auto;
+  padding: 2px 8px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.subnav-item {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: 2px 8px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  border-bottom: 3px solid transparent;
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--header-muted);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.subnav-item:hover {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.1);
+}
+.subnav-item[aria-current="location"],
+.subnav-item[aria-current="page"],
+.subnav-item[aria-current="true"] {
+  color: #ffffff;
+  font-weight: 700;
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.34);
+  border-bottom: 3px solid var(--header-accent);
+}
+.subnav-admin-link {
+  margin-left: auto;
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.32);
+  background: rgba(255, 255, 255, 0.08);
 }
 
 @media (min-width: 420px) {
@@ -778,7 +834,7 @@ svg.icon {
 
 .settings-sheet {
   position: fixed;
-  top: 64px;
+  top: var(--masthead-h);
   left: 0;
   right: 0;
   background: var(--surface);
@@ -786,7 +842,7 @@ svg.icon {
   border-bottom: 2px solid var(--accent);
   box-shadow: 0 22px 60px rgba(0, 0, 0, 0.24);
   z-index: 95;
-  max-height: calc(100dvh - 64px);
+  max-height: calc(100dvh - var(--masthead-h));
   overflow-y: auto;
   transform: translateY(-115%);
   visibility: hidden;
@@ -1056,6 +1112,7 @@ legend {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
   gap: 8px;
+  scroll-margin-top: calc(var(--masthead-h) + 14px);
 }
 
 .category-button {
@@ -1154,6 +1211,7 @@ legend {
   align-items: center;
   justify-content: space-between;
   margin-bottom: 9px;
+  scroll-margin-top: calc(var(--masthead-h) + 14px);
 }
 .thread-select-header h2 {
   font-size: 11px;
@@ -1525,12 +1583,12 @@ legend {
   border-radius: 8px;
   padding: 10px 12px;
   margin-bottom: 10px;
-  scroll-margin-top: 84px;
+  scroll-margin-top: calc(var(--masthead-h) + 14px);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.03);
 }
 
 .reply-entry {
-  scroll-margin-top: 84px;
+  scroll-margin-top: calc(var(--masthead-h) + 14px);
 }
 
 .comment {
@@ -1837,13 +1895,46 @@ body.no-comment-bg .is-replying-target > .comment .comment-text {
 }
 
 /* ---------------------------------------------------------------------
- * 7. フローティング投稿ボタン ＆ スライド式投稿ドロワー（モバイル＝下から）
+ * 7. フローティング操作枠（「上へ」＋「新規投稿」）＆ スライド式投稿ドロワー
  * --------------------------------------------------------------------- */
-.fab-write {
+.fab-stack {
   position: fixed;
   right: 16px;
   bottom: 16px;
   z-index: 55;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 10px;
+  pointer-events: none;
+  transition: transform 0.2s, opacity 0.2s;
+}
+.fab-stack > button {
+  pointer-events: auto;
+}
+.fab-top {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 46px;
+  min-height: 46px;
+  padding: 0 14px;
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1.5px solid var(--control-border);
+  font-size: 12px;
+  font-weight: 700;
+  box-shadow: 0 8px 24px rgba(20, 26, 44, 0.22);
+  transition: transform 0.18s, opacity 0.18s, background-color 0.15s, border-color 0.15s;
+}
+.fab-top:hover {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  border-color: var(--accent);
+}
+.fab-write {
   display: inline-flex;
   align-items: center;
   gap: 7px;
@@ -1860,7 +1951,7 @@ body.no-comment-bg .is-replying-target > .comment .comment-text {
 .fab-write:hover {
   background: var(--accent-hover);
 }
-body.composer-open .fab-write {
+body.composer-open .fab-stack {
   opacity: 0;
   pointer-events: none;
   transform: translateY(14px);
@@ -2678,15 +2769,69 @@ dialog::backdrop {
 /* ---------------------------------------------------------------------
  * 9. タブレット・PC拡張（min-width: 760px ➔ 2カラム ＋ 右スライドドロワー）
  * --------------------------------------------------------------------- */
+@media (max-width: 720px) {
+  /* スマホ狭幅（320px〜）では左右余白と返信字下げを詰めて本文幅を広げる */
+  .site-shell {
+    padding-inline: 8px;
+  }
+  .thread-content {
+    padding: 14px 8px 18px;
+  }
+  .thread-guide {
+    padding: 10px 10px;
+  }
+  .pinned-section {
+    padding: 10px 8px 4px;
+  }
+  .comment-root {
+    padding: 8px 8px;
+  }
+  .comment {
+    gap: 6px;
+  }
+  .avatar,
+  .replies .avatar,
+  .replies-flat .avatar {
+    width: 22px;
+    height: 22px;
+    font-size: 10px;
+  }
+  .comment-text {
+    padding: 6px 8px;
+  }
+  .replies {
+    margin: 6px 0 0 4px;
+    padding-left: 6px;
+  }
+  .composer-drawer {
+    padding: 10px 10px 14px;
+  }
+}
+
+@media (max-width: 360px) {
+  .submit-top-btn {
+    padding: 0 12px;
+    font-size: 12.5px;
+  }
+}
+
 @media (min-width: 760px) {
+  :root {
+    --masthead-h: 113px;
+  }
+  body.privacy-page {
+    --masthead-h: 78px;
+  }
   body {
     padding-bottom: 0;
   }
 
   .masthead {
-    height: 78px;
+    min-height: var(--masthead-h);
+    height: auto;
   }
   .masthead-inner {
+    min-height: 69px;
     padding: 0 32px;
     gap: 36px;
   }
@@ -2705,44 +2850,15 @@ dialog::backdrop {
     font-size: 8.5px;
   }
 
-  .header-nav {
-    height: 100%;
-    display: flex;
-    gap: 28px;
-    align-items: center;
-    font-size: 13px;
+  .board-subnav-inner {
+    min-height: 40px;
+    padding: 0 32px;
+    gap: 10px;
   }
-  .nav-current {
-    align-self: stretch;
-    display: flex;
-    align-items: center;
-    position: relative;
-    gap: 8px;
-    font-weight: 700;
-  }
-  .nav-current::after {
-    content: "";
-    position: absolute;
-    bottom: 0;
-    left: 0;
-    right: 0;
-    height: 3px;
-    background: var(--header-accent);
-  }
-  .nav-current span {
-    font-size: 9px;
-    letter-spacing: 1px;
-    color: var(--header-muted);
-  }
-  .header-nav button {
-    color: var(--header-muted);
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    height: 44px;
-  }
-  .header-nav .icon {
-    width: 15px;
+  .subnav-item {
+    min-height: 34px;
+    padding: 2px 12px;
+    font-size: 12.5px;
   }
 
   .auth-trigger,
@@ -2762,8 +2878,8 @@ dialog::backdrop {
 
   /* 上スライド設定シートをPC時は2列でコンパクトに配置 */
   .settings-sheet {
-    top: 78px;
-    max-height: calc(100dvh - 78px);
+    top: var(--masthead-h);
+    max-height: calc(100dvh - var(--masthead-h));
   }
   .settings-sheet-inner {
     padding: 24px 32px 20px;
@@ -2788,8 +2904,8 @@ dialog::backdrop {
     flex-direction: column;
     align-self: start;
     position: sticky;
-    top: 78px;
-    max-height: calc(100vh - 78px);
+    top: var(--masthead-h);
+    max-height: calc(100vh - var(--masthead-h));
     overflow-y: auto;
     overflow-x: hidden;
     overscroll-behavior: contain;
@@ -2963,7 +3079,7 @@ dialog::backdrop {
     width: auto;
   }
 
-  .fab-write {
+  .fab-stack {
     right: 28px;
     bottom: 28px;
   }
@@ -2974,12 +3090,12 @@ dialog::backdrop {
   }
 
   .composer-drawer {
-    top: 78px;
+    top: var(--masthead-h);
     left: auto;
     right: 0;
     bottom: 0;
     width: 400px;
-    max-height: calc(100dvh - 78px);
+    max-height: calc(100dvh - var(--masthead-h));
     border-top: 0;
     border-left: 2px solid var(--accent);
     border-right: 0;
@@ -3031,6 +3147,7 @@ dialog::backdrop {
 
 @media (min-width: 1180px) {
   .masthead-inner,
+  .board-subnav-inner,
   .site-shell {
     padding-left: 52px;
     padding-right: 52px;
@@ -3055,7 +3172,13 @@ dialog::backdrop {
  * 10. プライバシーポリシーページ（public/privacy.html 用・5テーマ/狭幅対応）
  * --------------------------------------------------------------------- */
 body.privacy-page {
+  --masthead-h: 64px;
   padding-bottom: 24px;
+}
+
+.privacy-page .masthead {
+  height: var(--masthead-h);
+  min-height: var(--masthead-h);
 }
 
 .privacy-page .brand {

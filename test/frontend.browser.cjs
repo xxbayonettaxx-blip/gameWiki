@@ -3971,6 +3971,195 @@ test('実ブラウザで下書き・遅延応答・入力シートを検証す�
     }
   });
 
+  await t.test('v1.3.1 一般UI(範囲2〜4): ナビバー・トップに戻る・スマホ狭幅/深ツリー/5テーマコントラスト', async () => {
+    try {
+      // 未ログイン時は「管理画面」入口が非表示で、カテゴリ/スレッド一覧/使い方の3項目だけ表示されること
+      await send('Network.clearBrowserCookies');
+      await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+      await send('Page.navigate', { url: url + '?scope2=guest#thread-1' });
+      await waitFor("document.querySelector('#thread-title')?.textContent === '雑談' && document.querySelector('#auth-open-label')?.textContent === 'ログイン'");
+
+      const guestNav = await evaluate(`({
+        hasCat: !document.querySelector('#nav-categories')?.hidden,
+        hasThr: !document.querySelector('#nav-threads')?.hidden,
+        hasGuide: !document.querySelector('#guide-open')?.hidden,
+        adminHidden: Boolean(document.querySelector('#masthead-admin-link')?.hidden),
+        catCurrent: document.querySelector('#nav-categories')?.getAttribute('aria-current'),
+        catBorderBottom: getComputedStyle(document.querySelector('#nav-categories')).borderBottomWidth,
+      })`);
+      assert.deepEqual(guestNav, {
+        hasCat: true,
+        hasThr: true,
+        hasGuide: true,
+        adminHidden: true,
+        catCurrent: 'location',
+        catBorderBottom: '3px',
+      });
+
+      await click('#guide-open');
+      await waitFor("document.querySelector('#guide-dialog')?.open === true");
+      await click('#guide-close');
+      await waitFor("document.querySelector('#guide-dialog')?.open === false");
+
+      // 管理者ログイン後は #masthead-admin-link が表示されること + 深い返信ツリー(5階層)を生成
+      await evaluate(`
+        (async () => {
+          const res = await fetch('api/auth/login', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify({ username: 'race_reg_user', password: 'race-reg-pass-1234' }),
+          });
+          if (!res.ok) throw new Error('admin login failed: ' + res.status);
+        })()
+      `);
+      const d0 = db.createPost({ threadId: 1, authorName: '階層0', visitorId: 'DEPTH00001', content: '深いツリー検証テキスト_長文折返し確認ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789' });
+      const d1 = db.createPost({ threadId: 1, parentId: d0.id, authorName: '階層1', visitorId: 'DEPTH00002', content: '返信1段目_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' });
+      const d2 = db.createPost({ threadId: 1, parentId: d1.id, authorName: '階層2', visitorId: 'DEPTH00003', content: '返信2段目_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB' });
+      const d3 = db.createPost({ threadId: 1, parentId: d2.id, authorName: '階層3', visitorId: 'DEPTH00004', content: '返信3段目_CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC' });
+      db.createPost({ threadId: 1, parentId: d3.id, authorName: '階層4', visitorId: 'DEPTH00005', content: '返信4段目フラット表示_DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD' });
+
+      await send('Page.navigate', { url: url + '?scope2=admin#thread-1' });
+      await waitFor("document.querySelector('#masthead-admin-link')?.hidden === false && document.querySelector('#comments')?.textContent.includes('階層4')");
+      assert.match(await evaluate("document.querySelector('#masthead-admin-link').getAttribute('href')"), /admin\.html$/);
+
+      // 320px 狭幅でナビバー(管理者4項目)・深い返信ツリーとも横スクロールが出ないこと
+      await send('Emulation.setDeviceMetricsOverride', { width: 320, height: 640, deviceScaleFactor: 1, mobile: true });
+      const narrowMetrics = await evaluate(`({
+        clientW: document.documentElement.clientWidth,
+        scrollW: document.documentElement.scrollWidth,
+        scrollH: document.documentElement.scrollHeight,
+        commentTextW: document.querySelector('#comments .comment-text')?.getBoundingClientRect().width || 0,
+        fabTopInitialHidden: document.querySelector('#fab-top')?.hidden,
+      })`);
+      assert.ok(narrowMetrics.scrollW <= narrowMetrics.clientW, `320px横はみ出し: ${JSON.stringify(narrowMetrics)}`);
+      assert.ok(narrowMetrics.scrollH > 1000, `ページ高が不足: ${narrowMetrics.scrollH}`);
+      assert.ok(narrowMetrics.commentTextW >= 180, `本文幅が狭い: ${narrowMetrics.commentTextW}`);
+      assert.equal(narrowMetrics.fabTopInitialHidden, true);
+
+      // #nav-threads 押下で aria-current が切り替わり、スレッド一覧へ移動すること
+      await click('#nav-threads');
+      assert.equal(await evaluate("document.querySelector('#nav-threads').getAttribute('aria-current')"), 'location');
+      assert.equal(await evaluate("document.querySelector('#nav-categories').hasAttribute('aria-current')"), false);
+
+      // scrollY > 320 で #fab-top が #fab-write のすぐ上に 44×44px 以上で表示されること
+      await evaluate("window.scrollTo(0, 520)");
+      await waitFor("document.querySelector('#fab-top')?.hidden === false");
+      const fabBox = await evaluate(`(() => {
+        const topRect = document.querySelector('#fab-top').getBoundingClientRect();
+        const writeRect = document.querySelector('#fab-write').getBoundingClientRect();
+        return {
+          w: topRect.width,
+          h: topRect.height,
+          aboveWrite: topRect.bottom <= writeRect.top + 1,
+          rightAligned: Math.abs(topRect.right - writeRect.right) <= 2,
+        };
+      })()`);
+      assert.ok(fabBox.w >= 44 && fabBox.h >= 44, JSON.stringify(fabBox));
+      assert.equal(fabBox.aboveWrite, true, JSON.stringify(fabBox));
+      assert.equal(fabBox.rightAligned, true, JSON.stringify(fabBox));
+
+      // 表示設定シート展開中は .fab-stack も inert になること
+      await click('#settings-open');
+      await waitFor("document.querySelector('#settings-sheet').classList.contains('is-open')");
+      assert.equal(await evaluate("Boolean(document.querySelector('.fab-stack').inert)"), true);
+      await click('#settings-close');
+      await waitFor("!document.querySelector('#settings-sheet').classList.contains('is-open')");
+      assert.equal(await evaluate("Boolean(document.querySelector('.fab-stack').inert)"), false);
+
+      // prefers-reduced-motion: reduce 時は即座に scrollY=0 へ戻り、#fab-top 非表示 & 先頭見出しか #main へフォーカス移動すること
+      await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+      await click('#fab-top');
+      assert.equal(await evaluate("Math.round(window.scrollY)"), 0);
+      assert.equal(await evaluate("document.querySelector('#fab-top').hidden"), true);
+      assert.ok(['category-title', 'main'].includes(await evaluate("document.activeElement?.id")));
+      assert.equal(await evaluate("document.querySelector('#nav-categories').getAttribute('aria-current')"), 'location');
+
+      // 320×420（ソフトキーボード表示中想定）で入力ドロワーを開いても横スクロールが出ないこと
+      await send('Emulation.setDeviceMetricsOverride', { width: 320, height: 420, deviceScaleFactor: 1, mobile: true });
+      await click('#write-comment');
+      await waitFor("document.querySelector('#composer-drawer').classList.contains('is-open')");
+      const keyboardNarrow = await evaluate(`({
+        clientW: document.documentElement.clientWidth,
+        scrollW: document.documentElement.scrollWidth,
+        drawerW: document.querySelector('#composer-drawer').clientWidth,
+        drawerScrollW: document.querySelector('#composer-drawer').scrollWidth,
+      })`);
+      assert.ok(keyboardNarrow.scrollW <= keyboardNarrow.clientW, JSON.stringify(keyboardNarrow));
+      assert.ok(keyboardNarrow.drawerScrollW <= keyboardNarrow.drawerW, JSON.stringify(keyboardNarrow));
+      await click('#composer-close');
+      await waitFor("!document.querySelector('#composer-drawer').classList.contains('is-open')");
+
+      // 全5テーマでナビバー項目と #fab-top のコントラスト比 >= 4.5 を検証
+      await evaluate("window.scrollTo(0, 520)");
+      await waitFor("document.querySelector('#fab-top')?.hidden === false");
+      const navThemeContrast = await evaluate(`(() => {
+        const parseRgba = (s) => {
+          const m = String(s).match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/i);
+          return m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])] : [0, 0, 0, 0];
+        };
+        const blendOver = (fg, bg) => {
+          const a = fg[3];
+          return [
+            fg[0] * a + bg[0] * (1 - a),
+            fg[1] * a + bg[1] * (1 - a),
+            fg[2] * a + bg[2] * (1 - a),
+            1,
+          ];
+        };
+        const effectiveBg = (el) => {
+          const chain = [];
+          for (let cur = el; cur; cur = cur.parentElement) {
+            chain.push(parseRgba(getComputedStyle(cur).backgroundColor));
+          }
+          let acc = parseRgba(getComputedStyle(document.body).backgroundColor);
+          if (acc[3] === 0) acc = [255, 255, 255, 1];
+          for (let i = chain.length - 1; i >= 0; i -= 1) {
+            if (chain[i][3] > 0) acc = blendOver(chain[i], acc);
+          }
+          return acc;
+        };
+        const relLum = ([r, g, b]) => {
+          const f = (c) => { const v = c / 255; return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+          return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+        };
+        const ratio = (c1, c2) => {
+          const l1 = relLum(c1);
+          const l2 = relLum(c2);
+          return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        };
+        const out = {};
+        for (const theme of ['light', 'dark', 'paper', 'ud-light', 'ud-dark']) {
+          document.documentElement.dataset.theme = theme;
+          const catEl = document.querySelector('#nav-categories');
+          const thrEl = document.querySelector('#nav-threads');
+          const admEl = document.querySelector('#masthead-admin-link');
+          const topEl = document.querySelector('#fab-top');
+          out[theme] = {
+            cat: ratio(parseRgba(getComputedStyle(catEl).color), effectiveBg(catEl)),
+            thr: ratio(parseRgba(getComputedStyle(thrEl).color), effectiveBg(thrEl)),
+            adm: ratio(parseRgba(getComputedStyle(admEl).color), effectiveBg(admEl)),
+            top: ratio(parseRgba(getComputedStyle(topEl).color), effectiveBg(topEl)),
+          };
+        }
+        document.documentElement.dataset.theme = 'light';
+        return out;
+      })()`);
+      for (const [theme, r] of Object.entries(navThemeContrast)) {
+        assert.ok(r.cat >= 4.5, `${theme} nav cat=${r.cat}`);
+        assert.ok(r.thr >= 4.5, `${theme} nav thr=${r.thr}`);
+        assert.ok(r.adm >= 4.5, `${theme} nav adm=${r.adm}`);
+        assert.ok(r.top >= 4.5, `${theme} fab top=${r.top}`);
+      }
+
+      assert.equal(await evaluate("(window.__cspViolations || []).length"), 0);
+    } finally {
+      await send('Emulation.setEmulatedMedia', { features: [] });
+      await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+      await send('Network.clearBrowserCookies');
+    }
+  });
+
   if (process.env.FRONTEND_ARTIFACT_DIR) {
     fs.mkdirSync(process.env.FRONTEND_ARTIFACT_DIR, { recursive: true });
     const screenshot = await send('Page.captureScreenshot', { format: 'png' });

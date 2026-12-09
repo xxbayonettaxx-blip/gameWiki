@@ -233,7 +233,7 @@
   // スマホ横画面では最初から Lightbox を全画面化して閲覧領域を確保する
   const LANDSCAPE_MOBILE_MEDIA = window.matchMedia('(orientation: landscape) and (max-height: 540px)');
   const COARSE_POINTER_MEDIA = window.matchMedia('(pointer: coarse)');
-  const BACKGROUND_SELECTORS = ['.skip-link', 'header.masthead', '.site-shell', '#fab-write'];
+  const BACKGROUND_SELECTORS = ['.skip-link', 'header.masthead', '.site-shell', '.fab-stack'];
 
   function syncOverlayAccessibility() {
     const isDesktop = DESKTOP_MEDIA.matches;
@@ -362,6 +362,8 @@
 
     const adminLink = $('#admin-page-link');
     if (adminLink) adminLink.hidden = !isActiveAdmin;
+    const mastheadAdminLink = $('#masthead-admin-link');
+    if (mastheadAdminLink) mastheadAdminLink.hidden = !isActiveAdmin;
     const roleEl = $('#auth-member-role');
     if (roleEl) {
       roleEl.textContent = state.user?.role === 'admin' ? '管理者' : '一般会員';
@@ -2402,6 +2404,82 @@
     };
     $('#pinned-comments').addEventListener('click', handlePostInteraction);
     $('#comments').addEventListener('click', handlePostInteraction);
+
+    // トップに戻るボタン・ナビゲーションバー現在地の状態管理
+    let subnavManualUntil = 0;
+
+    function setActiveSubnav(activeKey) {
+      const catNavBtn = $('#nav-categories');
+      const thrNavBtn = $('#nav-threads');
+      if (catNavBtn) {
+        if (activeKey === 'categories') catNavBtn.setAttribute('aria-current', 'location');
+        else catNavBtn.removeAttribute('aria-current');
+      }
+      if (thrNavBtn) {
+        if (activeKey === 'threads') thrNavBtn.setAttribute('aria-current', 'location');
+        else thrNavBtn.removeAttribute('aria-current');
+      }
+    }
+
+    function syncScrollState() {
+      const fabTop = $('#fab-top');
+      if (fabTop) {
+        fabTop.hidden = !(window.scrollY > 320);
+      }
+      if (Date.now() < subnavManualUntil) {
+        return;
+      }
+      if (window.scrollY <= 24) {
+        setActiveSubnav('categories');
+      } else {
+        const threadHdr = $('.thread-select-header');
+        if (threadHdr && threadHdr.getBoundingClientRect().top <= 130) {
+          setActiveSubnav('threads');
+        }
+      }
+    }
+
+    $('#nav-categories')?.addEventListener('click', () => {
+      subnavManualUntil = Date.now() + 450;
+      setActiveSubnav('categories');
+      const behavior = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+      if (DESKTOP_MEDIA.matches) {
+        window.scrollTo({ top: 0, behavior });
+      } else {
+        $('#categories')?.scrollIntoView({ behavior, block: 'start' });
+      }
+      const focusTarget =
+        $('#categories .category-button[aria-current="true"]') ||
+        $('#categories .category-button') ||
+        $('#category-title');
+      focusTarget?.focus({ preventScroll: true });
+    });
+
+    $('#nav-threads')?.addEventListener('click', () => {
+      subnavManualUntil = Date.now() + 450;
+      setActiveSubnav('threads');
+      const behavior = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+      $('.thread-select-header')?.scrollIntoView({ behavior, block: 'start' });
+      const focusTarget =
+        $('#threads .thread-card[aria-pressed="true"]') ||
+        $('#threads .thread-card') ||
+        $('#thread-select-heading');
+      focusTarget?.focus({ preventScroll: true });
+    });
+
+    // トップに戻る：最上部へ移動し、ボタンが消えてもフォーカスが迷子にならないよう先頭見出しか #main へ移す
+    $('#fab-top')?.addEventListener('click', () => {
+      subnavManualUntil = 0;
+      const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      window.scrollTo({ top: 0, behavior: reduced ? 'auto' : 'smooth' });
+      const focusTarget = $('#category-title') || $('#main');
+      focusTarget?.focus({ preventScroll: true });
+      setActiveSubnav('categories');
+      syncScrollState();
+    });
+
+    window.addEventListener('scroll', syncScrollState, { passive: true });
+    syncScrollState();
 
     // 新規投稿ドロワーを開く（ツールバー内ボタン ＆ 右下FAB）
     $('#write-comment').addEventListener('click', (e) => openComposer(null, e.currentTarget));
