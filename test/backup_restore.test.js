@@ -35,7 +35,9 @@ const { createLocalStorageAdapter } = require('../src/storage');
 const { createImageQueue, runMediaGc } = require('../src/media');
 const {
   JOURNAL_LOCK_SUFFIX,
+  JOURNAL_SCHEMA_VERSION,
   MediaJournalLockBusyError,
+  computeEntrySha256,
   createMediaDeleteJournal,
   flushDeleteJournalOutbox,
   parseAndInspectJournalFile,
@@ -3469,4 +3471,68 @@ test('Phase 3-4 Codex5 P2: ロック競合中のWeb管理削除・定期転記�
   assert.equal(mainInfo.entriesCount, 2);
   assert.equal(mainInfo.lastSeq, 2);
   assert.equal(mirrorInfo.lastEntrySha256, mainInfo.lastEntrySha256);
+});
+
+test('v1.4.0前方互換(案A): admin_update_site_assets を含む削除ジャーナルを読取り・追記連鎖できること', (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'basic-board-journal-v14-compat-'));
+  t.after(() => {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  const journalPath = path.join(tmpRoot, 'audit', 'media-deletes.jsonl');
+  const seedJournal = createMediaDeleteJournal({ journalPath, mediaEnv: 'test' });
+  const initInfo = seedJournal.ensureInitialized({ nowIso: '2026-12-09T12:00:00.000Z' });
+  assert.equal(initInfo.lastSeq, 0);
+
+  // v1.4.0 が書く削除行を模した 'admin_update_site_assets' 行 (seq=1) を直接追記
+  const mockV14RowBase = {
+    v: JOURNAL_SCHEMA_VERSION,
+    type: 'delete',
+    seq: 1,
+    outbox_id: 1,
+    event_id: crypto.randomUUID(),
+    media_env: 'test',
+    deleted_at: '2026-12-09T12:01:00.000Z',
+    action: 'admin_update_site_assets',
+    thread_id: null,
+    thread_created_at: null,
+    post_ids: [],
+    post_refs: [],
+    assets: ['a'.repeat(24)],
+    prev_sha256: initInfo.lastEntrySha256,
+  };
+  const mockV14Row = {
+    ...mockV14RowBase,
+    entry_sha256: computeEntrySha256(mockV14RowBase),
+  };
+  fs.appendFileSync(journalPath, `${JSON.stringify(mockV14Row)}\n`, 'utf8');
+
+  // 新しく生成したインスタンスで ensureInitialized() / inspect() が例外を出さないこと
+  const readerJournal = createMediaDeleteJournal({ journalPath, mediaEnv: 'test' });
+  const afterInit = readerJournal.ensureInitialized();
+  assert.equal(afterInit.entriesCount, 1);
+  assert.equal(afterInit.lastSeq, 1);
+
+  const inspected = readerJournal.inspect({ expectedMediaEnv: 'test' });
+  assert.equal(inspected.entriesCount, 1);
+  assert.equal(inspected.entries[0].action, 'admin_update_site_assets');
+
+  // 続けて v1.3.1 既存アクション 'admin_delete_post' を追記し、ハッシュ連鎖が正しいこと
+  const appended = readerJournal.appendEntry({
+    action: 'admin_delete_post',
+    deletedAt: '2026-12-09T12:05:00.000Z',
+    threadId: 1,
+    postIds: [1],
+    postRefs: [{ id: 1, thread_id: 1, created_at: '2026-12-09T11:00:00.000Z' }],
+    assets: ['b'.repeat(24)],
+    outboxId: 2,
+    eventId: crypto.randomUUID(),
+  });
+  assert.equal(appended.seq, 2);
+  assert.equal(appended.prev_sha256, mockV14Row.entry_sha256);
+
+  const finalInfo = parseAndInspectJournalFile(journalPath, { expectedMediaEnv: 'test' });
+  assert.equal(finalInfo.entriesCount, 2);
+  assert.equal(finalInfo.lastSeq, 2);
+  assert.equal(finalInfo.lastEntrySha256, appended.entry_sha256);
 });

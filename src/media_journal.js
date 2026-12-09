@@ -91,6 +91,7 @@ const ALLOWED_POST_REF_KEYS = new Set(['id', 'thread_id', 'created_at']);
 const ALLOWED_DELETE_ACTIONS = new Set([
   'admin_delete_post',
   'admin_purge_thread',
+  'admin_update_site_assets',
   'cli_delete',
   'cli_purge_tree',
   'cli_purge_thread',
